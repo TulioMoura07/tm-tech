@@ -1,0 +1,39 @@
+{
+  "versao": "2.4",
+  "data": "2026-11-26",
+  "notas": "Registro de atendimentos (PDF do atendimento, resumo para WhatsApp, histórico por PC, relatório do mês) e atualização automática pelo GitHub.",
+  "arquivos": [
+    {
+      "nome": "Painel.ps1",
+      "sha256": "365700AE662E1370AFA29E657FE6FB5718F1A4050A72F5B73C71EA98EA19AA1F"
+    },
+    {
+      "nome": "Instalar.ps1",
+      "sha256": "0DBB04B74FE9E5A11637C2ABFDC9224F40DA4B6803396357F016266E12E552AD"
+    },
+    {
+      "nome": "Instalar.bat",
+      "sha256": "ED85641071D4878C91D8CD25570907E6E28ADCE3A6E241B076CC585F156445BD"
+    },
+    {
+      "nome": "Abrir.bat",
+      "sha256": "1B4C66FD955B0B93D83F8D0245B15B4A9FDF7BC4A59603C290D8DE6A54765C4B"
+    },
+    {
+      "nome": "Abrir como administrador.bat",
+      "sha256": "7AC8FB9CF0857C52F66BC14B72AE07B030A73C1D1E41DEA011863DD0D61CDC9F"
+    },
+    {
+      "nome": "Desinstalar.bat",
+      "sha256": "AE04086C0B6A4B274BE3CB491417FEFBA298FF0750406F607EB142C585A2C8D4"
+    },
+    {
+      "nome": "LEIA-ME.txt",
+      "sha256": "32A6520B2CDDD985B9A21C43FFF718AAB56F7A5CFBE08FB412BAF66CD4BED72F"
+    },
+    {
+      "nome": "TM-Tech.ico",
+      "sha256": "1B8CCB8D6E7952F413A21F221913574F907D756C77684B90202F4C0507AB3B94"
+    }
+  ]
+}

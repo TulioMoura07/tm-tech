@@ -1,4 +1,4 @@
-﻿TM TECH 2.3 PREMIUM - Central de Suporte TI
+﻿TM TECH 2.4 PREMIUM - Central de Suporte TI
 Túlio Moura | TI - Suporte - Infraestrutura | @tuliomoura7 | (37) 99145-0502
 
 REQUISITOS
@@ -48,6 +48,20 @@ SEGURANÇA
 - Licenciamento: somente licenças válidas e KMS autorizado pela organização.
 - Use somente em computadores que você administra.
 - Manual.pdf e Tutorial.mp4 são da versão anterior (ilustrativos).
+
+NOVIDADES DA 2.4
+- ATENDIMENTOS: botão "+ Abrir atendimento" no topo. Informe cliente, usuário,
+  contato e problema; tudo o que você executar fica registrado. Ao fechar, informe
+  a solução e gere o PDF do atendimento (com antes/depois da nota de saúde e
+  campos de assinatura) e o resumo pronto para o WhatsApp do contato.
+- Histórico por computador (aparece ao abrir um atendimento) e Relatório de
+  atendimentos do mês em PDF (clientes, tempo gasto, ferramentas mais usadas).
+- Pasta dos atendimentos configurável (OneDrive ou servidor junta vários PCs).
+- Atendimento aberto não se perde: se o painel fechar, ele é retomado.
+- ATUALIZAÇÃO AUTOMÁTICA pelo GitHub (TulioMoura07/tm-tech): ao abrir, o painel
+  verifica se existe versão nova e mostra "Nova versão - Atualizar". O download
+  é conferido (SHA-256 e checagem do código) antes de instalar; a versão antiga
+  fica guardada em "backup-x.x" (Sobre > Voltar para a versão anterior).
 
 NOVIDADES DA 2.3
 - Ícone do TM TECH na barra de tarefas e abertura sem a janela azul do PowerShell.

@@ -1,16 +1,16 @@
 ﻿#Requires -Version 5.1
 <#
-    TM TECH 2.3 PREMIUM - Central de Suporte TI
+    TM TECH 2.4 PREMIUM - Central de Suporte TI
     Túlio Moura | TI - Suporte - Infraestrutura | @tuliomoura7 | (37) 99145-0502
 
     Windows 10/11 - Windows PowerShell 5.1 - Windows Forms
     Abrir:        atalho "TM TECH Premium" (pergunta o modo) ou Abrir.bat
     Parâmetros:   -Admin (modo técnico)  -Normal (modo consulta)
 #>
-param([switch]$Admin, [switch]$Normal, [switch]$Elevated)
+param([switch]$Admin, [switch]$Normal, [switch]$Elevated, [switch]$Restart)
 
 $ErrorActionPreference = 'Stop'
-$AppVersion = '2.3'
+$AppVersion = '2.4'
 $AppDir = $PSScriptRoot
 
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -46,7 +46,7 @@ $AppMutex = $null
 $gotMutex = $false
 try {
     $AppMutex = New-Object System.Threading.Mutex($false, 'Local\TMTech-CentralSuporte')
-    try { $gotMutex = $AppMutex.WaitOne($(if ($Elevated) { 10000 } else { 0 })) } catch [System.Threading.AbandonedMutexException] { $gotMutex = $true }
+    try { $gotMutex = $AppMutex.WaitOne($(if ($Elevated -or $Restart) { 10000 } else { 0 })) } catch [System.Threading.AbandonedMutexException] { $gotMutex = $true }
 } catch { $gotMutex = $false }
 if (-not $gotMutex) {
     $hw = [IntPtr]::Zero
@@ -72,6 +72,21 @@ $LogFile     = Join-Path $DataDir 'historico.log'
 $ServersFile = Join-Path $DataDir 'servidores.txt'
 $ReportDir   = Join-Path $DataDir 'Relatorios'
 New-Item -ItemType Directory -Force -Path $ReportDir | Out-Null
+
+# configurações (pasta dos atendimentos etc.)
+$ConfigFile = Join-Path $DataDir 'config.json'
+$Config = @{}
+try {
+    if (Test-Path -LiteralPath $ConfigFile) {
+        $cfgObj = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($pp in $cfgObj.PSObject.Properties) { $Config[$pp.Name] = $pp.Value }
+    }
+} catch { }
+function Save-Config { try { ($Config | ConvertTo-Json) | Set-Content -LiteralPath $ConfigFile -Encoding UTF8 } catch { } }
+$AtendDir = Join-Path $DataDir 'Atendimentos'
+if ($Config.AtendDir -and (Test-Path -LiteralPath $Config.AtendDir)) { $AtendDir = [string]$Config.AtendDir }
+try { New-Item -ItemType Directory -Force -Path $AtendDir | Out-Null } catch { }
+$UpdateBase = 'https://raw.githubusercontent.com/TulioMoura07/tm-tech/main/'
 if (-not (Test-Path -LiteralPath $ServersFile)) {
     $exemplo = @(
         '# Lista de servidores do TM TECH  -  formato: Nome;Host ou IP;Porta',
@@ -1295,6 +1310,58 @@ T 'relatorios' 'Copiar resultado da tela' 'Copia o texto do console para colar n
 T 'relatorios' 'Capturar tela do painel' 'Salva uma imagem PNG do painel na pasta de relatórios.' 'U' { Save-Screenshot }
 T 'relatorios' 'Abrir pasta de relatórios' 'Relatórios, backups de drivers e histórico.' 'U' { Start-Process explorer.exe $DataDir }
 
+# ---- Atendimentos
+T 'relatorios' 'Abrir atendimento' 'Registra cliente, usuário e problema. Tudo o que você executar fica anotado no atendimento.' 'U' { Start-Atendimento }
+T 'relatorios' 'Fechar atendimento' 'Registra a solução, gera o PDF do atendimento e o resumo para o WhatsApp.' 'U' { if ($Script:Atend) { Close-Atendimento } else { [void][Windows.Forms.MessageBox]::Show('Nenhum atendimento aberto.', 'TM TECH') } }
+T 'relatorios' 'Atendimentos deste PC' 'Histórico de atendimentos feitos neste computador.' '' {
+    $todos = @(Get-ChildItem -LiteralPath $AtendDir -Filter '*.json' -File -ErrorAction SilentlyContinue | ForEach-Object { try { Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { } })
+    $lista = @($todos | Where-Object { $_.Pc -eq $env:COMPUTERNAME } | Sort-Object Inicio -Descending)
+    L 'Computador' $env:COMPUTERNAME
+    L 'Atendimentos registrados' $lista.Count
+    foreach ($a in $lista) {
+        Head ('{0}  {1}' -f ([string]$a.Inicio).Substring(0, 16), $a.Cliente)
+        L 'Usuário' $a.Usuario
+        L 'Problema' $a.Problema
+        L 'Solução' $a.Solucao
+        $tag = if ($a.Status -eq 'Resolvido') { '[OK]' } else { '[AVISO]' }
+        "$tag Situação: $($a.Status)   •   $($a.Minutos) min   •   $(@($a.Acoes).Count) ferramenta(s)"
+    }
+    if (-not $lista.Count) { 'Nenhum atendimento registrado neste PC ainda. Use "Abrir atendimento".' }
+}
+T 'relatorios' 'Relatório de atendimentos do mês (PDF)' 'Quantidade, tempo gasto, clientes, computadores e problemas mais comuns no mês.' 'P' {
+    $mes = $In
+    $todos = @(Get-ChildItem -LiteralPath $AtendDir -Filter '*.json' -File -ErrorAction SilentlyContinue | ForEach-Object { try { Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { } })
+    $doMes = @($todos | Where-Object { "$($_.Inicio)".StartsWith($mes) } | Sort-Object Inicio)
+    Head "Resumo de $mes"
+    L 'Atendimentos' $doMes.Count
+    if (-not $doMes.Count) { "Nenhum atendimento registrado em $mes (pasta: $AtendDir)."; return }
+    $res = @($doMes | Where-Object Status -eq 'Resolvido').Count
+    $min = [double]($doMes | Measure-Object Minutos -Sum).Sum
+    L 'Resolvidos' ('{0} ({1:N0}%)' -f $res, (100 * $res / $doMes.Count))
+    L 'Pendentes / outros' ($doMes.Count - $res)
+    L 'Tempo total' ('{0:N0} min ({1:N1} h)' -f $min, ($min / 60))
+    L 'Tempo médio' ('{0:N0} min por atendimento' -f ($min / $doMes.Count))
+    L 'Computadores diferentes' (@($doMes | ForEach-Object Pc | Sort-Object -Unique).Count)
+    Head 'Por cliente'
+    $doMes | Group-Object Cliente | Sort-Object Count -Descending | ForEach-Object {
+        [pscustomobject]@{ Cliente = $_.Name; Atendimentos = $_.Count; Minutos = [double]($_.Group | Measure-Object Minutos -Sum).Sum; Resolvidos = @($_.Group | Where-Object Status -eq 'Resolvido').Count }
+    } | Format-Table -AutoSize | Out-String -Width 200
+    Head 'Ferramentas mais usadas'
+    $doMes | ForEach-Object { @($_.Acoes) } | Where-Object { $_ } | Group-Object Ferramenta | Sort-Object Count -Descending | Select-Object -First 12 |
+        Format-Table @{ n = 'Ferramenta'; e = { $_.Name } }, @{ n = 'Vezes'; e = { $_.Count } } -AutoSize | Out-String -Width 200
+    Head 'Todos os atendimentos'
+    $doMes | Select-Object @{ n = 'Data'; e = { ([string]$_.Inicio).Substring(0, 16) } }, Cliente, Usuario, Pc,
+        @{ n = 'Problema'; e = { $pb = [string]$_.Problema; if ($pb.Length -gt 50) { $pb.Substring(0, 49) + '…' } else { $pb } } }, Status, Minutos | Format-Table -AutoSize | Out-String -Width 240
+} {
+    $v = [Microsoft.VisualBasic.Interaction]::InputBox('Mês do relatório (AAAA-MM)', 'Relatório de atendimentos', (Get-Date -Format 'yyyy-MM'))
+    if ($v -match '^\d{4}-\d{2}$') { $v } else { $null }
+}
+T 'relatorios' 'Pasta dos atendimentos' 'Escolha onde salvar os atendimentos (ex.: OneDrive ou servidor, para juntar vários PCs).' 'U' { Set-AtendFolder }
+
+# ---- Atualização
+T 'sobre' 'Verificar atualizações' 'Procura uma versão nova do TM TECH no GitHub (TulioMoura07/tm-tech) e instala com um clique.' 'U' { Start-UpdateCheck $true }
+T 'sobre' 'Voltar para a versão anterior' 'Se uma atualização der problema, restaura a versão guardada antes dela.' 'U' { Restore-PreviousVersion }
+
 # ---- Sobre
 T 'sobre' 'Sobre o TM TECH' 'Versão, contato e informações desta máquina.' 'U' { Show-About }
 T 'sobre' 'Manual em PDF' 'Abre o manual do TM TECH.' 'U' { Open-AppFile 'Manual.pdf' }
@@ -1364,7 +1431,7 @@ $Sections = @(
     @{ Key = 'seguranca';   Title = 'Segurança e Drivers';  Glyph = (G 0xEA18); Desc = 'Defender, firewall, atualizações e drivers.' }
     @{ Key = 'servidores';  Title = 'Servidores e ERP';     Glyph = (G 0xE968); Desc = 'Teste de conexão SQL/ERP, lista de servidores, serviços e unidades de rede.' }
     @{ Key = 'licenca';     Title = 'Licenciamento';        Glyph = (G 0xE8D7); Desc = 'Ativação do Windows e Office. Use somente licenças válidas e KMS autorizado.' }
-    @{ Key = 'relatorios';  Title = 'Relatórios';           Glyph = (G 0xE9F9); Desc = 'Histórico por máquina, relatório completo, salvar e copiar resultados.' }
+    @{ Key = 'relatorios';  Title = 'Atendimentos';           Glyph = (G 0xE9F9); Desc = 'Abrir e fechar atendimentos, PDF do atendimento, histórico por PC e relatório do mês.' }
     @{ Key = 'sobre';       Title = 'Sobre';                Glyph = (G 0xE946); Desc = "TM TECH $AppVersion Premium - Túlio Moura" }
 )
 $SecByKey = @{}; foreach ($s in $Sections) { $SecByKey[$s.Key] = $s }
@@ -1497,7 +1564,7 @@ function Show-ModeChooser {
     }
     $Script:ModeChoice
 }
-if (-not $IsAdmin -and -not $Normal) {
+if (-not $IsAdmin -and -not $Normal -and -not $Restart) {
     $modo = $null
     try { if (Test-Path -LiteralPath $ModeFile) { $modo = ([IO.File]::ReadAllText($ModeFile)).Trim() } } catch { }
     if ($modo -ne 'admin' -and $modo -ne 'normal') { $modo = Show-ModeChooser }
@@ -1606,7 +1673,29 @@ $btnElevate.ForeColor = [Drawing.Color]::FromArgb(20, 20, 20)
 $btnElevate.Anchor = 'Top, Right'
 $btnElevate.Visible = -not $IsAdmin
 $header.Controls.Add($btnElevate)
-$header.Add_Resize({ param($s, $e) $btnElevate.Location = [Drawing.Point]::new($s.Width - $btnElevate.Width - (px 2), (px 44)) })
+$btnAtend = New-FlatButton '  + Abrir atendimento  ' $C.Accent { if ($Script:Atend) { Close-Atendimento } else { Start-Atendimento } }
+$btnAtend.AutoSize = $false
+$btnAtend.Height = px 28
+$header.Controls.Add($btnAtend)
+$btnUpdate = New-FlatButton '  Nova versão disponível  ' $C.Green { Invoke-Update }
+$btnUpdate.AutoSize = $false
+$btnUpdate.Height = px 28
+$btnUpdate.ForeColor = [Drawing.Color]::FromArgb(10, 30, 15)
+$btnUpdate.Visible = $false
+$header.Controls.Add($btnUpdate)
+$btnElevate.AutoSize = $false
+$btnElevate.Height = px 28
+function Set-HeaderButtons {
+    $x = $header.Width - (px 2)
+    foreach ($b in @($btnElevate, $btnUpdate, $btnAtend)) {
+        if (-not $b.Visible) { continue }
+        $b.Width = [Windows.Forms.TextRenderer]::MeasureText($b.Text, $b.Font).Width + (px 18)
+        $x -= $b.Width
+        $b.Location = [Drawing.Point]::new($x, (px 44))
+        $x -= (px 8)
+    }
+}
+$header.Add_Resize({ Set-HeaderButtons })
 
 $header.Add_Paint({
     param($s, $e)
@@ -1936,6 +2025,10 @@ function Update-HealthUI($checks) {
     $alertsFlow.ResumeLayout()
     $alertsBox.Invalidate()
     Write-Log 'Verificação de saúde' ("nota {0} ({1} crítico(s), {2} aviso(s))" -f $t.Score, $t.Bad, $t.Warn)
+    if ($Script:Atend) {
+        if ($null -eq $Script:Atend.NotaAntes -or $Script:Atend.NotaAntes -lt 0) { $Script:Atend.NotaAntes = $t.Score }
+        Add-AtendAction 'Verificação de saúde' ("nota $($t.Score)/100") 0 ((@($lista | Where-Object { $_.State -ne 'ok' } | ForEach-Object { $_.Name })) -join ', ')
+    }
 }
 function Invoke-HealthFix([string]$name) {
     $task = $Tasks | Where-Object { $_.Name -eq $name } | Select-Object -First 1
@@ -2723,6 +2816,376 @@ function Show-PickDialog([string]$Title, [string]$Label, [string[]]$Items) {
     $dlg.Dispose()
     $v
 }
+# ------------------------------------------------------------------ atendimentos
+$Script:Atend = $null
+$Script:AtendFile = $null
+$InvCult = [Globalization.CultureInfo]::InvariantCulture
+function Get-AtendList {
+    @(Get-ChildItem -LiteralPath $AtendDir -Filter '*.json' -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
+        })
+}
+function Save-Atend {
+    if (-not $Script:Atend -or -not $Script:AtendFile) { return }
+    try { ($Script:Atend | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $Script:AtendFile -Encoding UTF8 } catch { }
+}
+function Get-AtendMinutes($a) {
+    try { [int][Math]::Ceiling(((Get-Date) - [datetime]::ParseExact([string]$a.Inicio, 'yyyy-MM-dd HH:mm:ss', $InvCult)).TotalMinutes) } catch { 0 }
+}
+function Update-AtendButton {
+    if ($Script:Atend) {
+        $cli = [string]$Script:Atend.Cliente
+        if ($cli.Length -gt 22) { $cli = $cli.Substring(0, 21) + '…' }
+        $btnAtend.Text = '  ● Atendimento: {0} ({1} min)  —  Fechar  ' -f $cli, (Get-AtendMinutes $Script:Atend)
+        $btnAtend.BackColor = $C.Green
+        $btnAtend.ForeColor = [Drawing.Color]::FromArgb(10, 30, 15)
+    } else {
+        $btnAtend.Text = '  + Abrir atendimento  '
+        $btnAtend.BackColor = $C.Accent
+        $btnAtend.ForeColor = $C.White
+    }
+    Set-HeaderButtons
+}
+function New-DlgLabel([string]$t, [int]$x, [int]$y) {
+    $l = New-Object Windows.Forms.Label; $l.Text = $t; $l.AutoSize = $true; $l.ForeColor = $C.Muted
+    $l.Location = [Drawing.Point]::new($x, $y); $l
+}
+function New-DlgText([int]$x, [int]$y, [int]$w, [int]$h = 0) {
+    $t = New-Object Windows.Forms.TextBox
+    $t.BackColor = $C.Console; $t.ForeColor = $C.White; $t.BorderStyle = 'FixedSingle'
+    $t.Location = [Drawing.Point]::new($x, $y); $t.Width = $w
+    if ($h) { $t.Multiline = $true; $t.Height = $h; $t.ScrollBars = 'Vertical' }
+    $t
+}
+function New-DlgButton([string]$t, $back, [int]$x, [int]$y, [int]$w) {
+    $b = New-Object Windows.Forms.Button; $b.Text = $t; $b.FlatStyle = 'Flat'; $b.FlatAppearance.BorderSize = 0
+    $b.BackColor = $back; $b.ForeColor = $C.White; $b.Font = $F.Btn
+    $b.Location = [Drawing.Point]::new($x, $y); $b.Size = [Drawing.Size]::new($w, (px 34)); $b
+}
+function New-AtendForm([string]$Title, [int]$h) {
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = $Title
+    $dlg.FormBorderStyle = 'FixedDialog'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.ClientSize = [Drawing.Size]::new((px 600), $h)
+    $dlg.BackColor = $C.Side; $dlg.ForeColor = $C.White; $dlg.Font = $F.Label
+    try { $dlg.Icon = $form.Icon } catch { }
+    $dlg
+}
+function Show-AtendOpen {
+    $todos = Get-AtendList
+    $clientes = @($todos | ForEach-Object { [string]$_.Cliente } | Where-Object { $_ } | Sort-Object -Unique)
+    $destePc = @($todos | Where-Object { $_.Pc -eq $env:COMPUTERNAME } | Sort-Object Inicio -Descending)
+    $dlg = New-AtendForm 'Abrir atendimento' (px 520)
+    $x2 = px 180; $w2 = px 400
+    $cbCli = New-Object Windows.Forms.ComboBox; $cbCli.DropDownStyle = 'DropDown'; $cbCli.Location = [Drawing.Point]::new($x2, (px 18)); $cbCli.Width = $w2
+    foreach ($cl in $clientes) { [void]$cbCli.Items.Add($cl) }
+    $txSetor = New-DlgText $x2 (px 58) $w2
+    $txUser = New-DlgText $x2 (px 98) $w2
+    $txUser.Text = ($Ctx.User -split '\\')[-1]
+    $txCont = New-DlgText $x2 (px 138) $w2
+    $cbPri = New-Object Windows.Forms.ComboBox; $cbPri.DropDownStyle = 'DropDownList'; $cbPri.Location = [Drawing.Point]::new($x2, (px 178)); $cbPri.Width = px 160
+    foreach ($pv in 'Baixa', 'Normal', 'Alta', 'Urgente') { [void]$cbPri.Items.Add($pv) }
+    $cbPri.SelectedIndex = 1
+    $txProb = New-DlgText $x2 (px 218) $w2 (px 100)
+    $hist = New-Object Windows.Forms.Label
+    $hist.Location = [Drawing.Point]::new((px 20), (px 332)); $hist.Size = [Drawing.Size]::new((px 560), (px 120))
+    $hist.ForeColor = $C.Cyan; $hist.Font = $F.ToolDesc
+    if ($destePc.Count) {
+        $txt = "Atendimentos anteriores deste PC ($env:COMPUTERNAME): $($destePc.Count)`n"
+        foreach ($an in ($destePc | Select-Object -First 4)) {
+            $prob = [string]$an.Problema; if ($prob.Length -gt 70) { $prob = $prob.Substring(0, 69) + '…' }
+            $txt += ('• {0}  {1}  [{2}]  {3}' -f ([string]$an.Inicio).Substring(0, 10), $an.Cliente, $an.Status, $prob) + "`n"
+        }
+        $hist.Text = $txt
+    } else { $hist.Text = "Primeiro atendimento registrado neste PC ($env:COMPUTERNAME)." }
+    $ok = New-DlgButton 'Iniciar atendimento' $C.Accent (px 300) (px 466) (px 170)
+    $no = New-DlgButton 'Cancelar' $C.Border (px 480) (px 466) (px 100)
+    $no.DialogResult = 'Cancel'
+    $ok.Add_Click({
+            if (-not $cbCli.Text.Trim() -or -not $txProb.Text.Trim()) { [void][Windows.Forms.MessageBox]::Show('Informe o cliente/empresa e o problema relatado.', 'Abrir atendimento'); return }
+            $dlg.DialogResult = 'OK'
+        })
+    $dlg.Controls.AddRange(@((New-DlgLabel 'Cliente / empresa *' (px 20) (px 22)), $cbCli, (New-DlgLabel 'Setor' (px 20) (px 62)), $txSetor,
+            (New-DlgLabel 'Usuário atendido' (px 20) (px 102)), $txUser, (New-DlgLabel 'Contato (WhatsApp)' (px 20) (px 142)), $txCont,
+            (New-DlgLabel 'Prioridade' (px 20) (px 182)), $cbPri, (New-DlgLabel 'Problema relatado *' (px 20) (px 222)), $txProb, $hist, $ok, $no))
+    $dlg.CancelButton = $no
+    $r = $null
+    if ($dlg.ShowDialog($form) -eq 'OK') {
+        $r = @{ Cliente = $cbCli.Text.Trim(); Setor = $txSetor.Text.Trim(); Usuario = $txUser.Text.Trim(); Contato = $txCont.Text.Trim(); Prioridade = [string]$cbPri.SelectedItem; Problema = $txProb.Text.Trim() }
+    }
+    $dlg.Dispose()
+    $r
+}
+function Start-Atendimento {
+    if ($Script:Atend) { return }
+    $d = Show-AtendOpen
+    if (-not $d) { return }
+    $id = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $Script:Atend = [ordered]@{
+        Id = $id; Pc = $env:COMPUTERNAME; Modelo = ('{0} {1}' -f $PcInfo.Maker, $PcInfo.Model).Trim(); Windows = $OsName
+        Cliente = $d.Cliente; Setor = $d.Setor; Usuario = $d.Usuario; Contato = $d.Contato; Prioridade = $d.Prioridade; Problema = $d.Problema
+        Tecnico = $Ctx.Runner; Inicio = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); Fim = ''; Minutos = 0; Status = 'Em andamento'
+        Solucao = ''; Obs = ''; NotaAntes = $scoreCard.Tag.Score; NotaDepois = $null; Acoes = [System.Collections.ArrayList]::new()
+    }
+    $Script:AtendFile = Join-Path $AtendDir ("$id-$env:COMPUTERNAME.json")
+    Save-Atend
+    Update-AtendButton
+    Write-Log 'Atendimento aberto' $d.Cliente $d.Problema
+    $statusLbl.Text = 'Atendimento iniciado: tudo o que você executar fica registrado.'
+}
+function Get-ConsoleSummary {
+    $linhas = @($rtb.Lines | Where-Object { $_ -match '^\s*\[(FALHA|AVISO|!)\]|Nota de saúde|Total liberado' } | ForEach-Object { $_.Trim() } | Select-Object -First 5)
+    ($linhas -join ' | ')
+}
+function Add-AtendAction([string]$Name, [string]$Status, $Secs, [string]$Resumo = '') {
+    if (-not $Script:Atend) { return }
+    [void]$Script:Atend.Acoes.Add([ordered]@{ Hora = (Get-Date -Format 'HH:mm'); Ferramenta = $Name; Resultado = $Status; Segundos = $Secs; Detalhes = $Resumo })
+    Save-Atend
+}
+function Show-AtendClose {
+    $a = $Script:Atend
+    $dlg = New-AtendForm 'Fechar atendimento' (px 470)
+    $info = New-Object Windows.Forms.Label
+    $info.Location = [Drawing.Point]::new((px 20), (px 14)); $info.Size = [Drawing.Size]::new((px 560), (px 44))
+    $info.ForeColor = $C.Cyan; $info.Font = $F.ToolDesc
+    $info.Text = ('Cliente: {0}   •   Usuário: {1}   •   Tempo: {2} min   •   Ferramentas usadas: {3}' -f $a.Cliente, $a.Usuario, (Get-AtendMinutes $a), $a.Acoes.Count) + "`nProblema: " + $a.Problema
+    $x2 = px 180; $w2 = px 400
+    $txSol = New-DlgText $x2 (px 68) $w2 (px 110)
+    $cbSt = New-Object Windows.Forms.ComboBox; $cbSt.DropDownStyle = 'DropDownList'; $cbSt.Location = [Drawing.Point]::new($x2, (px 190)); $cbSt.Width = px 200
+    foreach ($sv in 'Resolvido', 'Pendente', 'Encaminhado', 'Sem solução') { [void]$cbSt.Items.Add($sv) }
+    $cbSt.SelectedIndex = 0
+    $txObs = New-DlgText $x2 (px 230) $w2 (px 70)
+    $ckPdf = New-Object Windows.Forms.CheckBox; $ckPdf.Text = 'Gerar o PDF do atendimento'; $ckPdf.Checked = $true; $ckPdf.AutoSize = $true; $ckPdf.Location = [Drawing.Point]::new($x2, (px 312))
+    $ckWa = New-Object Windows.Forms.CheckBox; $ckWa.Text = 'Abrir o WhatsApp com o resumo para o contato'; $ckWa.AutoSize = $true; $ckWa.Location = [Drawing.Point]::new($x2, (px 340))
+    $ckWa.Checked = [bool]($a.Contato -replace '\D', '')
+    $ok = New-DlgButton 'Fechar atendimento' $C.Green (px 300) (px 416) (px 170)
+    $ok.ForeColor = [Drawing.Color]::FromArgb(10, 30, 15)
+    $no = New-DlgButton 'Voltar' $C.Border (px 480) (px 416) (px 100)
+    $no.DialogResult = 'Cancel'
+    $ok.Add_Click({
+            if (-not $txSol.Text.Trim()) { [void][Windows.Forms.MessageBox]::Show('Descreva a solução aplicada (ou o que ficou pendente).', 'Fechar atendimento'); return }
+            $dlg.DialogResult = 'OK'
+        })
+    $dlg.Controls.AddRange(@($info, (New-DlgLabel 'Solução aplicada *' (px 20) (px 72)), $txSol, (New-DlgLabel 'Situação' (px 20) (px 194)), $cbSt,
+            (New-DlgLabel 'Observações' (px 20) (px 234)), $txObs, $ckPdf, $ckWa, $ok, $no))
+    $dlg.CancelButton = $no
+    $r = $null
+    if ($dlg.ShowDialog($form) -eq 'OK') { $r = @{ Solucao = $txSol.Text.Trim(); Status = [string]$cbSt.SelectedItem; Obs = $txObs.Text.Trim(); Pdf = $ckPdf.Checked; Whats = $ckWa.Checked } }
+    $dlg.Dispose()
+    $r
+}
+function Get-AtendLines($a) {
+    $fmt = '{0,-24}: {1}'
+    $l = New-Object System.Collections.ArrayList
+    [void]$l.Add('=== DADOS DO ATENDIMENTO ===')
+    foreach ($par in @(@('Nº do atendimento', $a.Id), @('Cliente / empresa', $a.Cliente), @('Setor', $a.Setor), @('Usuário atendido', $a.Usuario), @('Contato', $a.Contato),
+            @('Prioridade', $a.Prioridade), @('Computador', ('{0}  ({1})' -f $a.Pc, $a.Modelo)), @('Técnico', $a.Tecnico), @('Início', $a.Inicio), @('Fim', $a.Fim), @('Tempo de atendimento', "$($a.Minutos) min"))) {
+        if ("$($par[1])".Trim()) { [void]$l.Add(($fmt -f $par[0], $par[1])) }
+    }
+    $stTag = if ($a.Status -eq 'Resolvido') { '[OK]    ' } else { '[AVISO] ' }
+    [void]$l.Add($stTag + 'Situação: ' + $a.Status)
+    [void]$l.Add('=== PROBLEMA RELATADO ===')
+    foreach ($ln in ([string]$a.Problema -split "`r?`n")) { [void]$l.Add($ln) }
+    [void]$l.Add('=== SOLUÇÃO APLICADA ===')
+    foreach ($ln in ([string]$a.Solucao -split "`r?`n")) { [void]$l.Add($ln) }
+    [void]$l.Add('=== O QUE FOI FEITO NO COMPUTADOR ===')
+    if (@($a.Acoes).Count) {
+        foreach ($ac in $a.Acoes) {
+            $tempo = if ($ac.Segundos) { " ($($ac.Segundos) s)" } else { '' }
+            [void]$l.Add(('{0}  {1,-44} {2}{3}' -f $ac.Hora, $ac.Ferramenta, $ac.Resultado, $tempo))
+            if ($ac.Detalhes) { [void]$l.Add('       ' + $ac.Detalhes) }
+        }
+    } else { [void]$l.Add('Nenhuma ferramenta do TM TECH foi usada neste atendimento.') }
+    [void]$l.Add('=== SAÚDE DO COMPUTADOR ===')
+    $antes = if ($a.NotaAntes -ge 0) { "$($a.NotaAntes)/100" } else { '-' }
+    $depois = if ($a.NotaDepois -ge 0) { "$($a.NotaDepois)/100" } else { '-' }
+    [void]$l.Add(($fmt -f 'Nota no início', $antes))
+    [void]$l.Add(($fmt -f 'Nota no fim', $depois))
+    if ($a.NotaAntes -ge 0 -and $a.NotaDepois -gt $a.NotaAntes) { [void]$l.Add("[OK] A saúde do computador melhorou $($a.NotaDepois - $a.NotaAntes) pontos.") }
+    if ($a.Obs) {
+        [void]$l.Add('=== OBSERVAÇÕES ===')
+        foreach ($ln in ([string]$a.Obs -split "`r?`n")) { [void]$l.Add($ln) }
+    }
+    [void]$l.Add('')
+    [void]$l.Add('')
+    [void]$l.Add('______________________________________          ______________________________________')
+    [void]$l.Add('Túlio Moura - técnico responsável                  Cliente / usuário')
+    [string[]]$l
+}
+function Close-Atendimento {
+    if (-not $Script:Atend) { return }
+    if ($Script:Run) { [void][Windows.Forms.MessageBox]::Show('Aguarde a ferramenta em execução terminar antes de fechar o atendimento.', 'TM TECH'); return }
+    $d = Show-AtendClose
+    if (-not $d) { return }
+    $a = $Script:Atend
+    $a.Fim = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $a.Minutos = Get-AtendMinutes $a
+    $a.Solucao = $d.Solucao; $a.Status = $d.Status; $a.Obs = $d.Obs
+    $a.NotaDepois = $scoreCard.Tag.Score
+    Save-Atend
+    $linhas = Get-AtendLines $a
+    $Script:Atend = $null
+    $Script:AtendFile = $null
+    Update-AtendButton
+    Write-Log 'Atendimento fechado' $a.Status ("$($a.Cliente) - $($a.Minutos) min")
+    if ($d.Pdf) { Export-ReportPdf ("Atendimento $($a.Id) - $($a.Cliente)") $linhas }
+    $resumo = "*Atendimento TM TECH* nº $($a.Id)`nCliente: $($a.Cliente)`nComputador: $($a.Pc)`nProblema: $($a.Problema)`nSolução: $($a.Solucao)`nSituação: $($a.Status)`nTempo: $($a.Minutos) min`nTécnico: Túlio Moura - TI | (37) 99145-0502"
+    try { [Windows.Forms.Clipboard]::SetText($resumo) } catch { }
+    if ($d.Whats) {
+        $num = $a.Contato -replace '\D', ''
+        if ($num.Length -in 10, 11) { $num = '55' + $num }
+        if ($num.Length -ge 12) { Start-Process ('https://wa.me/' + $num + '?text=' + [Uri]::EscapeDataString($resumo)) }
+        else { [void][Windows.Forms.MessageBox]::Show('Contato sem número válido. O resumo foi copiado: cole no WhatsApp.', 'TM TECH') }
+    }
+    $statusLbl.Text = 'Atendimento fechado. Resumo copiado para a área de transferência.'
+}
+function Set-AtendFolder {
+    $dlg = New-Object Windows.Forms.FolderBrowserDialog
+    $dlg.Description = 'Pasta onde os atendimentos ficam salvos (ex.: pasta do OneDrive ou do servidor, para juntar vários PCs)'
+    $dlg.SelectedPath = $AtendDir
+    if ($dlg.ShowDialog($form) -eq 'OK') {
+        $Script:AtendDir = $dlg.SelectedPath
+        $Config.AtendDir = $dlg.SelectedPath
+        Save-Config
+        [void][Windows.Forms.MessageBox]::Show("Atendimentos agora são salvos em:`n$($dlg.SelectedPath)`n`nOs anteriores continuam na pasta antiga.", 'TM TECH')
+    }
+    $dlg.Dispose()
+}
+
+# ------------------------------------------------------------------ atualização automática (GitHub TulioMoura07/tm-tech)
+$Script:UpdateInfo = $null
+$CheckUpdateCode = @'
+try {
+    $j = Invoke-RestMethod -Uri ($UpdBase + 'versao.json?t=' + [DateTime]::UtcNow.Ticks) -TimeoutSec 15 -Headers @{ 'Cache-Control' = 'no-cache' }
+    [pscustomobject]@{ Ok = $true; Versao = [string]$j.versao; Notas = [string]$j.notas; Data = [string]$j.data; Arquivos = @($j.arquivos) }
+} catch { [pscustomobject]@{ Ok = $false; Erro = $_.Exception.Message } }
+'@
+$DownloadUpdateCode = @'
+try {
+    $dir = Join-Path $env:TEMP ('TMTech-Update-' + $UpdVer)
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $wc = New-Object Net.WebClient
+    foreach ($arq in $UpdFiles) {
+        $nome = [string]$arq.nome
+        if ($nome -notmatch '^[\w .()\-]+$') { throw "Nome de arquivo inválido na atualização: $nome" }
+        $dest = Join-Path $dir $nome
+        $wc.DownloadFile($UpdBase + [Uri]::EscapeDataString($nome) + '?t=' + [DateTime]::UtcNow.Ticks, $dest)
+        if ($arq.sha256) {
+            $h = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
+            if ($h -ne ([string]$arq.sha256).ToUpper()) { throw "O arquivo $nome chegou diferente do publicado (verificação de segurança). Tente de novo em alguns minutos." }
+        }
+    }
+    $painel = Join-Path $dir 'Painel.ps1'
+    if (-not (Test-Path -LiteralPath $painel)) { throw 'A atualização não contém o Painel.ps1.' }
+    $tok = $null; $errs = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($painel, [ref]$tok, [ref]$errs)
+    if ($errs.Count) { throw ('A nova versão tem um erro de código (linha {0}: {1}). Atualização cancelada para não quebrar o TM TECH.' -f $errs[0].Extent.StartLineNumber, $errs[0].Message) }
+    [pscustomobject]@{ Ok = $true; Dir = $dir }
+} catch { [pscustomobject]@{ Ok = $false; Erro = $_.Exception.Message } }
+'@
+function Start-UpdateCheck([bool]$Manual = $false) {
+    Start-BgJob $CheckUpdateCode @{ UpdBase = $UpdateBase } {
+        param($out, $st)
+        $r = @($out) | Select-Object -Last 1
+        if (-not $r -or -not $r.Ok) {
+            if ($st.Manual) { [void][Windows.Forms.MessageBox]::Show("Não foi possível verificar atualizações:`n$($r.Erro)", 'TM TECH', 'OK', 'Warning') }
+            return
+        }
+        $nova = $false
+        try { $nova = ([version]$r.Versao -gt [version]$AppVersion) } catch { }
+        if ($nova) {
+            $Script:UpdateInfo = $r
+            $btnUpdate.Text = "  Nova versão $($r.Versao)  —  Atualizar  "
+            $btnUpdate.Visible = $true
+            Set-HeaderButtons
+            Write-Log 'Atualização disponível' $r.Versao
+            if ($st.Manual) { Invoke-Update }
+        } elseif ($st.Manual) {
+            [void][Windows.Forms.MessageBox]::Show("Você já está na versão mais recente ($AppVersion).", 'TM TECH', 'OK', 'Information')
+        }
+    } @{ Manual = $Manual }
+}
+function Invoke-Update {
+    $u = $Script:UpdateInfo
+    if (-not $u) { Start-UpdateCheck $true; return }
+    if ($Script:Run) { [void][Windows.Forms.MessageBox]::Show('Aguarde a ferramenta em execução terminar.', 'TM TECH'); return }
+    if ($Script:Atend) { [void][Windows.Forms.MessageBox]::Show('Feche o atendimento em andamento antes de atualizar.', 'TM TECH'); return }
+    $r = [Windows.Forms.MessageBox]::Show("Atualizar o TM TECH de $AppVersion para $($u.Versao)?`n`nNovidades:`n$($u.Notas)`n`nO painel será fechado e reaberto sozinho.", 'Atualização disponível', 'YesNo', 'Information')
+    if ($r -ne 'Yes') { return }
+    $btnUpdate.Enabled = $false
+    $btnUpdate.Text = '  Baixando atualização...  '
+    Set-HeaderButtons
+    Start-BgJob $DownloadUpdateCode @{ UpdBase = $UpdateBase; UpdFiles = @($u.Arquivos); UpdVer = $u.Versao } {
+        param($out, $st)
+        $r = @($out) | Select-Object -Last 1
+        if (-not $r -or -not $r.Ok) {
+            $btnUpdate.Enabled = $true
+            $btnUpdate.Text = "  Nova versão $($st.Versao)  —  Atualizar  "
+            Set-HeaderButtons
+            [void][Windows.Forms.MessageBox]::Show("A atualização não foi instalada:`n$($r.Erro)", 'TM TECH', 'OK', 'Warning')
+            Write-Log 'Atualização' 'Erro' $r.Erro
+            return
+        }
+        Install-Update $r.Dir $st.Versao
+    } @{ Versao = $u.Versao }
+}
+function Install-Update([string]$NewDir, [string]$NewVer) {
+    try {
+        $bk = Join-Path $AppDir ('backup-' + $AppVersion)
+        New-Item -ItemType Directory -Force -Path $bk | Out-Null
+        Get-ChildItem -LiteralPath $AppDir -File | Where-Object { $_.Extension -in '.ps1', '.bat', '.txt', '.ico', '.json', '.md' } | Copy-Item -Destination $bk -Force
+        foreach ($arq in (Get-ChildItem -LiteralPath $NewDir -File)) {
+            Copy-Item -LiteralPath $arq.FullName -Destination (Join-Path $AppDir $arq.Name) -Force
+        }
+        Get-ChildItem -LiteralPath $AppDir -File | Unblock-File -ErrorAction SilentlyContinue
+    } catch {
+        [void][Windows.Forms.MessageBox]::Show("Erro ao copiar os arquivos da atualização:`n$($_.Exception.Message)`n`nA versão atual continua funcionando.", 'TM TECH', 'OK', 'Error')
+        return
+    }
+    Write-Log 'Atualização instalada' "de $AppVersion para $NewVer"
+    [void][Windows.Forms.MessageBox]::Show("TM TECH atualizado para a versão $NewVer.`nO painel vai reabrir agora.", 'TM TECH', 'OK', 'Information')
+    $argsNovo = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Restart' -f (Join-Path $AppDir 'Painel.ps1')
+    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList $argsNovo
+    $form.Close()
+}
+function Restore-PreviousVersion {
+    $bks = @(Get-ChildItem -LiteralPath $AppDir -Directory -Filter 'backup-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { $_.Name })
+    if (-not $bks.Count) { [void][Windows.Forms.MessageBox]::Show('Nenhuma versão anterior guardada neste PC.', 'TM TECH'); return }
+    $esc = Show-PickDialog 'Voltar versão' 'Restaurar qual versão? (o painel será reaberto)' $bks
+    if (-not $esc) { return }
+    if ($Script:Run -or $Script:Atend) { [void][Windows.Forms.MessageBox]::Show('Termine a tarefa ou o atendimento em andamento antes.', 'TM TECH'); return }
+    Copy-Item -Path (Join-Path (Join-Path $AppDir $esc) '*') -Destination $AppDir -Force
+    Write-Log 'Versão restaurada' $esc
+    $argsNovo = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Restart' -f (Join-Path $AppDir 'Painel.ps1')
+    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList $argsNovo
+    $form.Close()
+}
+
+function Resume-Atendimento {
+    $pend = @(Get-ChildItem -LiteralPath $AtendDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object {
+            $o = $null
+            try { $o = Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
+            if ($o -and $o.Status -eq 'Em andamento' -and $o.Pc -eq $env:COMPUTERNAME) { [pscustomobject]@{ File = $_.FullName; Obj = $o } }
+        }) | Select-Object -First 1
+    if (-not $pend) { return }
+    $o = $pend.Obj
+    $r = [Windows.Forms.MessageBox]::Show("Existe um atendimento em andamento neste PC:`n`nCliente: $($o.Cliente)`nProblema: $($o.Problema)`nAberto em: $($o.Inicio)`n`nContinuar este atendimento?`n(Não = marcar como não finalizado)", 'Atendimento em andamento', 'YesNo', 'Question')
+    $h = [ordered]@{}
+    foreach ($pp in $o.PSObject.Properties) { $h[$pp.Name] = $pp.Value }
+    $h.Acoes = [System.Collections.ArrayList]::new()
+    foreach ($ac in @($o.Acoes)) { if ($ac) { [void]$h.Acoes.Add($ac) } }
+    $Script:Atend = $h
+    $Script:AtendFile = $pend.File
+    if ($r -ne 'Yes') {
+        $h.Status = 'Não finalizado'; $h.Fim = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        Save-Atend
+        $Script:Atend = $null; $Script:AtendFile = $null
+    }
+    Update-AtendButton
+}
+
 function Show-About {
     $rtb.Clear()
     Write-Console "=== TM TECH $AppVersion PREMIUM - CENTRAL DE SUPORTE TI ==="
@@ -2762,7 +3225,7 @@ function Restart-Elevated {
 }
 function Invoke-Task($task, [bool]$Recheck = $false) {
     if ($task.Ui) {
-        try { & $task.Code; Write-Log $task.Name 'Aberto' } catch { [void][Windows.Forms.MessageBox]::Show("Não foi possível abrir: $($_.Exception.Message)", 'TM TECH', 'OK', 'Warning') }
+        try { & $task.Code; Write-Log $task.Name 'Aberto'; if ($task.Name -notmatch 'atendimento') { Add-AtendAction $task.Name 'Aberto' 0 } } catch { [void][Windows.Forms.MessageBox]::Show("Não foi possível abrir: $($_.Exception.Message)", 'TM TECH', 'OK', 'Warning') }
         return
     }
     if ($Script:Run) { [void][Windows.Forms.MessageBox]::Show("Já existe uma tarefa em execução: $($Script:Run.Name).`nAguarde ou clique em Cancelar.", 'TM TECH'); return }
@@ -2789,6 +3252,7 @@ function Invoke-Task($task, [bool]$Recheck = $false) {
     $rs.SessionStateProxy.SetVariable('U', $Ctx.User)
     $rs.SessionStateProxy.SetVariable('D', $DataDir)
     $rs.SessionStateProxy.SetVariable('In', $inputValue)
+    $rs.SessionStateProxy.SetVariable('AtendDir', $AtendDir)
     $ps = [powershell]::Create()
     $ps.Runspace = $rs
     [void]$ps.AddScript($Shared + "`n" + $Prelude + "`n& {`n" + $task.Code.ToString() + $Suffix)
@@ -2814,6 +3278,7 @@ function Complete-Task {
     Write-Console ('>>> ' + $status + ' em ' + $secs + ' s')
     try { $run.PS.Dispose(); $run.RS.Dispose() } catch { }
     Write-Log $run.Name $status "($secs s)"
+    Add-AtendAction $run.Name $status $secs (Get-ConsoleSummary)
     $statusLbl.Text = "$status : $($run.Name) ($secs s)"
     $Script:Run = $null
     Set-Busy $false
@@ -3002,7 +3467,7 @@ function Show-TcpDialog {
 # ------------------------------------------------------------------ eventos da janela
 $metricTimer = New-Object Windows.Forms.Timer
 $metricTimer.Interval = 5000
-$metricTimer.Add_Tick({ Start-MetricsUpdate })
+$metricTimer.Add_Tick({ Start-MetricsUpdate; if ($Script:Atend) { Update-AtendButton } })
 
 $form.Add_Shown({
     try { [void][TMTech.Native]::ShowWindow([TMTech.Native]::GetConsoleWindow(), 0) } catch { }
@@ -3010,6 +3475,9 @@ $form.Add_Shown({
     Start-MetricsUpdate
     $metricTimer.Start()
     Start-HealthCheck
+    Update-AtendButton
+    Resume-Atendimento
+    Start-UpdateCheck $false
     Write-Log 'Painel aberto' "v$AppVersion"
 })
 $form.Add_KeyDown({
