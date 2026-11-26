@@ -1,0 +1,97 @@
+﻿TM TECH 2.3 PREMIUM - Central de Suporte TI
+Túlio Moura | TI - Suporte - Infraestrutura | @tuliomoura7 | (37) 99145-0502
+
+REQUISITOS
+- Windows 10 ou 11 com Windows PowerShell 5.1 (já vem no Windows).
+
+INSTALAÇÃO
+1. Extraia o ZIP inteiro numa pasta (não execute de dentro do ZIP).
+2. Feche a versão anterior, se estiver aberta.
+3. Execute Instalar.bat (como usuário normal).
+4. Use o atalho "TM TECH Premium" (Área de Trabalho e menu Iniciar).
+   Ao abrir, escolha:
+   - Modo Técnico (administrador): todas as ferramentas. O Windows pede permissão.
+   - Modo Consulta (usuário comum): diagnósticos sem alterar o sistema.
+   Marque "Lembrar minha escolha" para não perguntar de novo
+   (para voltar a perguntar: Sobre > Escolher modo ao abrir).
+   Só abre um TM TECH por vez: clicar de novo traz a janela para a frente.
+   Sem instalar: Abrir.bat ou "Abrir como administrador.bat".
+
+COMO USAR
+- Menu lateral: Início, Sistema e Hardware, Manutenção, Limpeza e Otimização, Rede,
+  Impressoras, Microsoft 365, Segurança e Drivers, Servidores e ERP, Licenciamento,
+  Relatórios e Sobre.
+- Clique numa ferramenta para executar. O resultado aparece ao vivo no console abaixo.
+- Etiqueta ADMIN = exige administrador. O painel oferece reabrir como admin.
+- Ações que alteram o sistema pedem confirmação. O botão Cancelar interrompe a tarefa.
+- Copiar / Salvar TXT: leva o resultado para o chamado, e-mail ou WhatsApp.
+- F5 atualiza os indicadores; Esc volta ao Início.
+
+USUÁRIO LOGADO
+- O painel identifica quem está logado no PC (mesmo quando você abre com a conta de
+  administrador) e limpa os temporários e o cache do Teams do perfil CERTO.
+
+TESTE DE CONEXÃO (SQL / ERP)
+- Início > "Testar Conexão (SQL / ERP)". Informe IP e porta (1433 SQL Server, 1521 Oracle).
+- O resultado diz se o problema é de rede (sem resposta), servidor/firewall (responde
+  ping, porta não) ou configuração (porta recusada / nome não encontrado).
+- "Salvar na lista" guarda o servidor. "Testar lista de servidores" testa todos de uma vez.
+
+HISTÓRICO E RELATÓRIOS
+- Tudo fica registrado em C:\ProgramData\TM-Tech\historico.log (por máquina).
+- Relatórios, capturas de tela e backups de drivers ficam em C:\ProgramData\TM-Tech.
+  (Se a pasta não puder ser gravada, é usado %LOCALAPPDATA%\TM-Tech.)
+- servidores.txt (mesma pasta): Nome;Host;Porta, um por linha.
+
+SEGURANÇA
+- A política Bypass vale só para este processo. Use apenas arquivos confiáveis.
+- Licenciamento: somente licenças válidas e KMS autorizado pela organização.
+- Use somente em computadores que você administra.
+- Manual.pdf e Tutorial.mp4 são da versão anterior (ilustrativos).
+
+NOVIDADES DA 2.3
+- Ícone do TM TECH na barra de tarefas e abertura sem a janela azul do PowerShell.
+- Um atalho só, com escolha de Modo Técnico ou Modo Consulta; uma janela por vez.
+- Cabe na tela de notebook (1366x768): menu compacto, ferramentas que se ajustam
+  à largura e console sempre visível. Nova barra de carregamento animada.
+- Indicadores clicáveis: processador, memória (cada pente), discos (temperatura,
+  desgaste, horas ligado), rede/Wi-Fi/provedor e tempo ligado/desligamentos.
+- Gerenciador de processos (CPU, memória, fabricante, versão, caminho, filtrar,
+  ordenar, finalizar) e lista completa de dispositivos e drivers.
+- Exportar PDF profissional de qualquer resultado, com marca, modelo, série,
+  Windows (versão e há quanto tempo instalado) e usuário.
+- Exame completo do PC (PDF) e Investigar desligamentos inesperados.
+- Teste de velocidade e provedor dentro do painel (sem abrir o navegador).
+- Impressoras: diagnóstico, adicionar por IP, padrão, página de teste, remover,
+  limpar drivers sem uso; lista com fabricante, modelo e versão do driver.
+- Drivers: lista completa, drivers antigos, procurar e instalar pelo Windows Update.
+- Assistente de Solução: descreva o problema e receba o roteiro de ferramentas;
+  "Pesquisar erro" e "Perguntar à IA" (abre o Claude com os dados do PC).
+- Programas instalados com data de instalação e tamanho. CPU que mostrava "-".
+
+NOVIDADES DA 2.2
+- Tela inicial com SAÚDE DO COMPUTADOR: nota de 0 a 100 e diagnóstico rápido de
+  internet, espaço em disco, SSD/HD, saúde dos discos, memória, tempo ligado,
+  reinício pendente, antivírus, firewall, Windows Update, ativação, drivers,
+  erros críticos, temporários, inicialização e bateria.
+- Botão "Resolver" ao lado de cada aviso: abre a correção certa. Depois de
+  corrigir, a nota é recalculada sozinha.
+- Otimização rápida (1 clique): temporários do usuário e do Windows, cache de
+  internet, relatórios de erro e DNS. Só apaga arquivos com mais de 24 horas.
+- Verificação geral do PC (relatório com nota) e Reparo completo (DISM + SFC).
+- Indicadores com gráfico de CPU e RAM em tempo real, atualizados a cada 5 s em
+  segundo plano. O teste de conexão SQL/ERP também não congela mais a janela.
+- Correções: menu lateral que podia dar erro ao abrir uma seção; usuário logado
+  correto em servidores com várias sessões RDP; Cancelar agora encerra também o
+  DISM (DismHost) e avisa que o SFC termina sozinho no Windows.
+- F5 atualiza indicadores e a verificação de saúde.
+
+NOVIDADES DA 2.1 (anterior)
+- Nova interface: menu lateral, tela inicial em blocos, indicadores com barras.
+- Console ao vivo com cores, botão Cancelar e tempo de execução.
+- Execução em segundo plano mais rápida (sem travar a janela).
+- Correções: acentos e texto do SFC, erros falsos de DISM/CHKDSK, painel que travava
+  a cada 15 s, clique em categoria sem ferramenta, ícone ausente.
+- Novos: destravar fila de impressão, testar impressoras de rede, testes de
+  conectividade com diagnóstico, reset de rede, sincronizar Intune, limpar cache do
+  Teams, atualizações pendentes, relatório completo do PC, lista de servidores.

@@ -1,0 +1,3042 @@
+﻿#Requires -Version 5.1
+<#
+    TM TECH 2.3 PREMIUM - Central de Suporte TI
+    Túlio Moura | TI - Suporte - Infraestrutura | @tuliomoura7 | (37) 99145-0502
+
+    Windows 10/11 - Windows PowerShell 5.1 - Windows Forms
+    Abrir:        atalho "TM TECH Premium" (pergunta o modo) ou Abrir.bat
+    Parâmetros:   -Admin (modo técnico)  -Normal (modo consulta)
+#>
+param([switch]$Admin, [switch]$Normal, [switch]$Elevated)
+
+$ErrorActionPreference = 'Stop'
+$AppVersion = '2.3'
+$AppDir = $PSScriptRoot
+
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+try {
+    Add-Type -Namespace TMTech -Name Native -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr hWnd, int nCmdShow);
+[DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr hWnd, int nCmdShow);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindow(string lpClassName, string lpWindowName);
+[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SetCurrentProcessExplicitAppUserModelID(string AppID);
+'@
+} catch { }
+# esconde a janela azul do PowerShell e usa identidade própria na barra de tarefas (ícone do TM TECH)
+try { [void][TMTech.Native]::ShowWindow([TMTech.Native]::GetConsoleWindow(), 0) } catch { }
+try { [void][TMTech.Native]::SetCurrentProcessExplicitAppUserModelID('TulioMoura.TMTech.CentralSuporte') } catch { }
+
+$LaunchArgs = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Elevated' -f $PSCommandPath
+if ($Admin -and -not $IsAdmin) {
+    try { Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList $LaunchArgs } catch { }
+    return
+}
+
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
+try { [void][TMTech.Native]::SetProcessDPIAware() } catch { }
+[Windows.Forms.Application]::EnableVisualStyles()
+
+# ------------------------------------------------ uma única janela do TM TECH por vez
+$MainTitle = "TM TECH $AppVersion - Central de Suporte TI"
+$AppMutex = $null
+$gotMutex = $false
+try {
+    $AppMutex = New-Object System.Threading.Mutex($false, 'Local\TMTech-CentralSuporte')
+    try { $gotMutex = $AppMutex.WaitOne($(if ($Elevated) { 10000 } else { 0 })) } catch [System.Threading.AbandonedMutexException] { $gotMutex = $true }
+} catch { $gotMutex = $false }
+if (-not $gotMutex) {
+    $hw = [IntPtr]::Zero
+    try { $hw = [TMTech.Native]::FindWindow($null, $MainTitle) } catch { }
+    if ($hw -ne [IntPtr]::Zero) { [void][TMTech.Native]::ShowWindowAsync($hw, 9); [void][TMTech.Native]::SetForegroundWindow($hw) }
+    else { [void][Windows.Forms.MessageBox]::Show('O TM TECH já está aberto neste computador.', 'TM TECH', 'OK', 'Information') }
+    return
+}
+function Exit-AppMutex { try { $AppMutex.ReleaseMutex() } catch { }; try { $AppMutex.Dispose() } catch { } }
+
+# ---------------------------------------------------------------- pastas e log
+$DataDir = Join-Path $env:ProgramData 'TM-Tech'
+try {
+    New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+    if ($IsAdmin) { try { & icacls.exe $DataDir /grant '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null } catch { } }
+    [IO.File]::AppendAllText((Join-Path $DataDir 'teste-escrita.tmp'), '')
+    Remove-Item -LiteralPath (Join-Path $DataDir 'teste-escrita.tmp') -Force -ErrorAction SilentlyContinue
+} catch {
+    $DataDir = Join-Path $env:LOCALAPPDATA 'TM-Tech'
+    New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+}
+$LogFile     = Join-Path $DataDir 'historico.log'
+$ServersFile = Join-Path $DataDir 'servidores.txt'
+$ReportDir   = Join-Path $DataDir 'Relatorios'
+New-Item -ItemType Directory -Force -Path $ReportDir | Out-Null
+if (-not (Test-Path -LiteralPath $ServersFile)) {
+    $exemplo = @(
+        '# Lista de servidores do TM TECH  -  formato: Nome;Host ou IP;Porta',
+        '# Linhas iniciadas com # são ignoradas. Edite e salve.',
+        'Exemplo SQL Server;192.168.1.10;1433',
+        'Exemplo Oracle (ERP);192.168.1.20;1521',
+        'Internet (Microsoft);www.microsoft.com;443'
+    )
+    [IO.File]::WriteAllLines($ServersFile, $exemplo, [Text.Encoding]::UTF8)
+}
+
+function Write-Log([string]$Task, [string]$Status, [string]$Extra = '') {
+    try {
+        $line = '{0} | {1} | logado: {2} | executor: {3} | {4} | {5} {6}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $env:COMPUTERNAME, $Ctx.User, $Ctx.Runner, $Task, $Status, $Extra
+        [IO.File]::AppendAllText($LogFile, $line.TrimEnd() + [Environment]::NewLine, [Text.Encoding]::UTF8)
+    } catch { }
+}
+
+# ------------------------------------------- usuário logado (não o administrador)
+function Get-LoggedUser {
+    $user = $null
+    # 1) dono do explorer.exe desta mesma sessão (correto em RDP/servidor com várias sessões)
+    try {
+        $mySession = (Get-Process -Id $PID).SessionId
+        foreach ($ex in @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'")) {
+            if ($ex.SessionId -ne $mySession) { continue }
+            $o = Invoke-CimMethod -InputObject $ex -MethodName GetOwner
+            if ($o.User) { $user = "$($o.Domain)\$($o.User)"; break }
+        }
+    } catch { }
+    # 2) usuário do console
+    if (-not $user) { try { $user = (Get-CimInstance Win32_ComputerSystem).UserName } catch { } }
+    if (-not $user) { $user = "$env:USERDOMAIN\$env:USERNAME" }
+    $profilePath = $null
+    try {
+        $sid = (New-Object Security.Principal.NTAccount($user)).Translate([Security.Principal.SecurityIdentifier]).Value
+        $profilePath = (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'").LocalPath
+    } catch { }
+    if (-not $profilePath -or -not (Test-Path -LiteralPath $profilePath)) { $profilePath = $env:USERPROFILE }
+    [pscustomobject]@{ User = $user; Profile = $profilePath; Runner = "$env:USERDOMAIN\$env:USERNAME" }
+}
+$Ctx = Get-LoggedUser
+$OsName = ''
+try {
+    $osInfo = Get-CimInstance Win32_OperatingSystem
+    $rv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+    $OsName = ('{0} {1}' -f ($osInfo.Caption -replace 'Microsoft ', ''), $rv.DisplayVersion).Trim()
+} catch { }
+$PcInfo = @{ Maker = ''; Model = ''; Serial = ''; Installed = $null; Build = ''; Cpu = ''; Ram = '' }
+try {
+    $cs0 = Get-CimInstance Win32_ComputerSystem
+    $PcInfo.Maker = "$($cs0.Manufacturer)".Trim(); $PcInfo.Model = "$($cs0.Model)".Trim()
+    $PcInfo.Ram = '{0:N0} GB' -f ($cs0.TotalPhysicalMemory / 1GB)
+    if ($PcInfo.Maker -match 'LENOVO') { $ver = (Get-CimInstance Win32_ComputerSystemProduct).Version; if ($ver) { $PcInfo.Model = "$ver ($($PcInfo.Model))" } }
+} catch { }
+try { $PcInfo.Serial = "$((Get-CimInstance Win32_BIOS).SerialNumber)".Trim() } catch { }
+try { $PcInfo.Installed = $osInfo.InstallDate; $PcInfo.Build = '{0}.{1}' -f $osInfo.BuildNumber, $rv.UBR } catch { }
+try { $PcInfo.Cpu = "$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)".Trim() } catch { }
+
+# ----------------------------------------- código compartilhado (painel e tarefas)
+$Shared = @'
+function Test-Tcp([string]$HostName, [int]$Port, [int]$Timeout = 3000) {
+    $res = [ordered]@{ Ok = $false; Ms = $null; Ip = $null; Kind = ''; Msg = '' }
+    try {
+        $ips = [Net.Dns]::GetHostAddresses($HostName)
+        $ip = $ips | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
+        if (-not $ip) { $ip = $ips | Select-Object -First 1 }
+        $res.Ip = $ip.IPAddressToString
+    } catch {
+        $res.Kind = 'dns'
+        $res.Msg = "O nome '$HostName' não foi encontrado no DNS. Confira o nome ou use o IP."
+        return [pscustomobject]$res
+    }
+    $client = New-Object Net.Sockets.TcpClient($ip.AddressFamily)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $ar = $client.BeginConnect($ip, $Port, $null, $null)
+        if ($ar.AsyncWaitHandle.WaitOne($Timeout)) {
+            $client.EndConnect($ar)
+            $res.Ok = $true; $res.Ms = $sw.ElapsedMilliseconds; $res.Kind = 'ok'
+            $res.Msg = "O servidor está respondendo na porta $Port ($($res.Ms) ms)."
+        } else { $res.Kind = 'timeout' }
+    } catch {
+        $ex = $_.Exception
+        while ($ex.InnerException) { $ex = $ex.InnerException }
+        if ($ex -is [Net.Sockets.SocketException] -and "$($ex.SocketErrorCode)" -eq 'ConnectionRefused') { $res.Kind = 'refused' }
+        else { $res.Kind = 'erro'; $res.Msg = $ex.Message }
+    } finally { $client.Close() }
+    if (-not $res.Ok) {
+        $pingOk = $false
+        try { $pingOk = ((New-Object Net.NetworkInformation.Ping).Send($ip, 1000).Status -eq 'Success') } catch { }
+        switch ($res.Kind) {
+            'refused' { $res.Msg = "O servidor $($res.Ip) respondeu, mas recusou a porta $Port. Serviço parado ou porta errada (configuração)." }
+            'timeout' {
+                if ($pingOk) { $res.Msg = "O servidor $($res.Ip) responde ping, mas a porta $Port não respondeu. Provável firewall bloqueando ou serviço parado." }
+                else { $res.Msg = "Sem resposta de $($res.Ip). Servidor desligado, fora da rede/VPN ou bloqueando a conexão (rede)." }
+            }
+            default { $res.Msg = "Falha ao conectar: $($res.Msg)" }
+        }
+    }
+    [pscustomobject]$res
+}
+
+function Get-ServerList([string]$File) {
+    if (-not (Test-Path -LiteralPath $File)) { return }
+    foreach ($line in [IO.File]::ReadAllLines($File)) {
+        $l = $line.Trim()
+        if (-not $l -or $l.StartsWith('#')) { continue }
+        $parts = $l.Split(';')
+        if ($parts.Count -ge 3 -and $parts[2].Trim() -match '^\d{1,5}$') {
+            [pscustomobject]@{ Name = $parts[0].Trim(); Host = $parts[1].Trim(); Port = [int]$parts[2].Trim() }
+        }
+    }
+}
+
+# ---- verificação de saúde (usada no painel inicial e na tarefa "Verificação geral do PC")
+function New-Check([string]$Name, [string]$State, [string]$Detail, [string]$Fix = '') {
+    [pscustomobject]@{ Name = $Name; State = $State; Detail = $Detail; Fix = $Fix }
+}
+function Get-HealthScore($Checks) {
+    $nota = 100
+    foreach ($k in @($Checks)) { if ($k.State -eq 'warn') { $nota -= 7 } elseif ($k.State -eq 'bad') { $nota -= 18 } }
+    [Math]::Max(0, $nota)
+}
+function Get-Health {
+    # Internet
+    $t = Test-Tcp 'www.microsoft.com' 443 3000
+    New-Check 'Internet' $(if ($t.Ok) { 'ok' } else { 'bad' }) $(if ($t.Ok) { "Conectada ($($t.Ms) ms)" } else { $t.Msg }) 'Testes de conectividade'
+
+    # Espaço no disco do sistema
+    try {
+        $dk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'" -ErrorAction Stop
+        $livre = [Math]::Round(100 * $dk.FreeSpace / $dk.Size)
+        $st = if ($livre -lt 10) { 'bad' } elseif ($livre -lt 20) { 'warn' } else { 'ok' }
+        New-Check "Espaço no disco $env:SystemDrive" $st ('{0}% livre ({1:N0} GB de {2:N0} GB)' -f $livre, ($dk.FreeSpace / 1GB), ($dk.Size / 1GB)) 'Otimização rápida (1 clique)'
+    } catch { }
+
+    # Disco do sistema: SSD ou HD
+    try {
+        $num = (Get-Partition -DriveLetter $env:SystemDrive.Substring(0, 1) -ErrorAction Stop).DiskNumber
+        $pd = Get-PhysicalDisk -ErrorAction Stop | Where-Object { "$($_.DeviceId)" -eq "$num" } | Select-Object -First 1
+        if ($pd -and "$($pd.MediaType)" -eq 'HDD') { New-Check 'Tipo do disco do sistema' 'warn' 'HD mecânico (lento). Trocar por SSD deixa o PC muito mais rápido.' '' }
+        elseif ($pd -and "$($pd.MediaType)" -eq 'SSD') { New-Check 'Tipo do disco do sistema' 'ok' "SSD ($($pd.BusType))" '' }
+    } catch { }
+
+    # Saúde física dos discos
+    try {
+        $ruins = @(Get-PhysicalDisk -ErrorAction Stop | Where-Object { "$($_.HealthStatus)" -ne 'Healthy' })
+        if ($ruins.Count) { New-Check 'Saúde dos discos' 'bad' (($ruins | ForEach-Object { "$($_.FriendlyName): $($_.HealthStatus)" }) -join '; ') 'Saúde do disco (HD/SSD)' }
+        else { New-Check 'Saúde dos discos' 'ok' 'Todos os discos saudáveis' 'Saúde do disco (HD/SSD)' }
+    } catch { }
+
+    # Memória RAM
+    try {
+        $ramGB = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB
+        $st = if ($ramGB -lt 3.5) { 'bad' } elseif ($ramGB -lt 7.5) { 'warn' } else { 'ok' }
+        $txt = '{0:N0} GB instalados' -f $ramGB
+        if ($st -ne 'ok') { $txt += '. Recomendado 8 GB ou mais para Windows 10/11.' }
+        New-Check 'Memória RAM' $st $txt ''
+    } catch { }
+
+    # Tempo ligado e reinício pendente
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $up = (Get-Date) - $os.LastBootUpTime
+        $st = if ($up.TotalDays -ge 14) { 'bad' } elseif ($up.TotalDays -ge 7) { 'warn' } else { 'ok' }
+        $txt = if ($up.TotalDays -ge 1) { '{0} dia(s) sem reiniciar' -f [int][Math]::Floor($up.TotalDays) } else { '{0}h sem reiniciar' -f [int][Math]::Floor($up.TotalHours) }
+        if ($st -ne 'ok') { $txt += '. Reinicie para liberar memória e aplicar atualizações.' }
+        New-Check 'Tempo ligado' $st $txt ''
+    } catch { }
+    $pend = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+            (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+    New-Check 'Reinício pendente' $(if ($pend) { 'warn' } else { 'ok' }) $(if ($pend) { 'O Windows está aguardando reiniciar para concluir atualizações.' } else { 'Nenhum' }) ''
+
+    # Antivírus
+    $usarCentral = $false
+    try {
+        $mp = Get-MpComputerStatus -ErrorAction Stop
+        if ($mp.AMRunningMode -and "$($mp.AMRunningMode)" -ne 'Normal') { $usarCentral = $true }
+        elseif (-not $mp.RealTimeProtectionEnabled) { New-Check 'Antivírus (Defender)' 'bad' 'Proteção em tempo real DESLIGADA' 'Abrir Segurança do Windows' }
+        else {
+            $idade = ((Get-Date) - $mp.AntivirusSignatureLastUpdated).TotalDays
+            $st = if ($idade -gt 7) { 'bad' } elseif ($idade -gt 3) { 'warn' } else { 'ok' }
+            New-Check 'Antivírus (Defender)' $st ('Ativo. Assinaturas de {0:dd/MM/yyyy}' -f $mp.AntivirusSignatureLastUpdated) 'Atualizar assinaturas do Defender'
+        }
+    } catch { $usarCentral = $true }
+    if ($usarCentral) {
+        $av = @(Get-CimInstance -Namespace root\SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue)
+        if ($av.Count) { New-Check 'Antivírus' 'ok' ((@($av | ForEach-Object { $_.displayName }) | Select-Object -Unique) -join ', ') '' }
+        else { New-Check 'Antivírus' 'bad' 'Nenhum antivírus identificado' 'Abrir Segurança do Windows' }
+    }
+
+    # Firewall
+    try {
+        $off = @(Get-NetFirewallProfile -ErrorAction Stop | Where-Object { "$($_.Enabled)" -eq 'False' } | ForEach-Object { $_.Name })
+        if ($off.Count) { New-Check 'Firewall' 'warn' ('Desligado em: ' + ($off -join ', ')) 'Abrir Segurança do Windows' }
+        else { New-Check 'Firewall' 'ok' 'Ativo em todos os perfis' '' }
+    } catch { }
+
+    # Windows Update
+    try {
+        $last = Get-HotFix -ErrorAction Stop | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
+        if ($last) {
+            $dias = [int]((Get-Date) - $last.InstalledOn).TotalDays
+            $st = if ($dias -gt 60) { 'bad' } elseif ($dias -gt 35) { 'warn' } else { 'ok' }
+            New-Check 'Windows Update' $st ('Última atualização instalada há {0} dia(s) ({1})' -f $dias, $last.HotFixID) 'Abrir Windows Update'
+        }
+    } catch { }
+
+    # Ativação
+    try {
+        $lic = Get-CimInstance SoftwareLicensingProduct -Filter "PartialProductKey IS NOT NULL AND Name LIKE 'Windows%'" -ErrorAction Stop | Select-Object -First 1
+        if ($lic) {
+            $ok = ($lic.LicenseStatus -eq 1)
+            New-Check 'Ativação do Windows' $(if ($ok) { 'ok' } else { 'warn' }) $(if ($ok) { 'Windows ativado' } else { 'Windows NÃO ativado' }) 'Status da ativação do Windows'
+        }
+    } catch { }
+
+    # Dispositivos com erro
+    try {
+        $dev = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { "$($_.Status)" -eq 'Error' })
+        if ($dev.Count) { New-Check 'Dispositivos e drivers' 'warn' ('{0} com erro: {1}' -f $dev.Count, ((@($dev | Select-Object -First 2 | ForEach-Object { $_.FriendlyName })) -join ', ')) 'Dispositivos com erro' }
+        else { New-Check 'Dispositivos e drivers' 'ok' 'Nenhum dispositivo com erro' '' }
+    } catch { }
+
+    # Erros críticos recentes
+    $crit = @()
+    try { $crit = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Level = 1; StartTime = (Get-Date).AddDays(-3) } -MaxEvents 20 -ErrorAction Stop) } catch { }
+    if ($crit.Count) { New-Check 'Erros críticos (3 dias)' 'warn' ('{0} evento(s). Último: {1} (ID {2}) em {3:dd/MM HH:mm}' -f $crit.Count, $crit[0].ProviderName, $crit[0].Id, $crit[0].TimeCreated) 'Erros críticos recentes' }
+    else { New-Check 'Erros críticos (3 dias)' 'ok' 'Nenhum desligamento inesperado ou falha crítica' '' }
+
+    # Temporários do usuário logado
+    try {
+        $tmp = Join-Path $P 'AppData\Local\Temp'
+        $bytes = (Get-ChildItem -LiteralPath $tmp -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+        if (-not $bytes) { $bytes = 0 }
+        $st = if ($bytes -gt 5GB) { 'bad' } elseif ($bytes -gt 1GB) { 'warn' } else { 'ok' }
+        New-Check 'Arquivos temporários' $st ('{0:N2} GB na pasta Temp do usuário' -f ($bytes / 1GB)) 'Otimização rápida (1 clique)'
+    } catch { }
+
+    # Inicialização
+    try {
+        $n = @(Get-CimInstance Win32_StartupCommand -ErrorAction Stop).Count
+        New-Check 'Programas na inicialização' $(if ($n -gt 15) { 'warn' } else { 'ok' }) ('{0} programa(s) abrem junto com o Windows' -f $n) 'Configurar inicialização'
+    } catch { }
+
+    # Bateria (notebooks)
+    try {
+        $cheia = @(Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity -ErrorAction Stop)[0].FullChargedCapacity
+        $projeto = @(Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData -ErrorAction Stop)[0].DesignedCapacity
+        if ($cheia -and $projeto) {
+            $saude = [Math]::Min(100, [Math]::Round(100 * $cheia / $projeto))
+            $st = if ($saude -lt 50) { 'bad' } elseif ($saude -lt 70) { 'warn' } else { 'ok' }
+            New-Check 'Bateria' $st ('Capacidade em {0}% da original' -f $saude) 'Relatório de bateria'
+        }
+    } catch { }
+}
+'@
+. ([scriptblock]::Create($Shared))
+
+# ------------------------------------------------ ajudantes usados pelas tarefas
+# Variáveis disponíveis nas tarefas: $P (perfil do usuário logado), $U (usuário logado),
+# $D (pasta de dados), $In (valor digitado). Evite usar $p/$u/$d/$in como variáveis locais.
+$Prelude = @'
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+
+function L([string]$k, $v) { '{0,-26}: {1}' -f $k, $v }
+function Head([string]$t) { ''; ('=== ' + $t.ToUpper() + ' ' + ('=' * [Math]::Max(3, 56 - $t.Length))) }
+function GB($b) { if ($b) { '{0:N1} GB' -f ([double]$b / 1GB) } else { '-' } }
+function Mark([bool]$ok) { if ($ok) { '[OK]   ' } else { '[FALHA]' } }
+
+function Invoke-Unicode([scriptblock]$Block) {
+    $old = [Console]::OutputEncoding
+    try { [Console]::OutputEncoding = [Text.Encoding]::Unicode } catch { }
+    try { & $Block } finally { try { [Console]::OutputEncoding = $old } catch { } }
+}
+
+function Remove-OldFiles([string]$Root, [int]$Hours) {
+    $r = [pscustomobject]@{ Count = 0; Bytes = [int64]0; Fail = 0 }
+    if (-not (Test-Path -LiteralPath $Root)) { return $r }
+    $limit = (Get-Date).AddHours(-$Hours)
+    $stack = New-Object System.Collections.Stack
+    $dirs = New-Object System.Collections.ArrayList
+    $stack.Push((Get-Item -LiteralPath $Root -Force))
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        try { $items = $dir.GetFileSystemInfos() } catch { continue }
+        foreach ($i in $items) {
+            if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }   # nunca segue atalhos/junções
+            if ($i -is [IO.DirectoryInfo]) { $stack.Push($i); [void]$dirs.Add($i); continue }
+            if ($i.LastWriteTime -lt $limit) {
+                try { $size = $i.Length; $i.Attributes = 'Normal'; $i.Delete(); $r.Count++; $r.Bytes += $size } catch { $r.Fail++ }
+            }
+        }
+    }
+    foreach ($dir in ($dirs | Sort-Object { $_.FullName.Length } -Descending)) {
+        try { if (@($dir.GetFileSystemInfos()).Count -eq 0) { $dir.Delete() } } catch { }
+    }
+    $r
+}
+
+function Format-DriverVersion($v) {
+    try { $n = [uint64]$v; '{0}.{1}.{2}.{3}' -f ($n -shr 48), (($n -shr 32) -band 0xFFFF), (($n -shr 16) -band 0xFFFF), ($n -band 0xFFFF) } catch { "$v" }
+}
+function Format-Span([TimeSpan]$t) {
+    if ($t.TotalDays -ge 1) { '{0}d {1}h {2}min' -f $t.Days, $t.Hours, $t.Minutes } elseif ($t.TotalHours -ge 1) { '{0}h {1}min' -f $t.Hours, $t.Minutes } else { '{0}min' -f [int]$t.TotalMinutes }
+}
+function Get-ShutdownReport([int]$Dias = 30) {
+    $ini = (Get-Date).AddDays(-$Dias)
+    $ev = @()
+    try { $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41, 1001, 1074, 6005, 6006, 6008; StartTime = $ini } -ErrorAction Stop) } catch { }
+    $k41 = @($ev | Where-Object { $_.Id -eq 41 -and $_.ProviderName -eq 'Microsoft-Windows-Kernel-Power' })
+    $bsod = @($ev | Where-Object { $_.Id -eq 1001 -and $_.ProviderName -match 'WER-SystemErrorReporting|BugCheck' })
+    $plan = @($ev | Where-Object { $_.Id -eq 1074 })
+    $liga = @($ev | Where-Object { $_.Id -eq 6005 })
+    $whea = @()
+    try { $whea = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $ini } -MaxEvents 20 -ErrorAction Stop) } catch { }
+    $semTelaAzul = @($k41 | Where-Object { -not $_.Properties -or [int64]$_.Properties[0].Value -eq 0 })
+
+    Head "Resumo dos últimos $Dias dias"
+    L 'Vezes que o PC ligou' $liga.Count
+    L 'Desligou sem aviso (41)' $k41.Count
+    L 'Telas azuis (BSOD)' $bsod.Count
+    L 'Erros de hardware (WHEA)' $whea.Count
+    L 'Desligamentos normais' $plan.Count
+    $dumps = @(Get-ChildItem -LiteralPath "$env:windir\Minidump" -Filter *.dmp -ErrorAction SilentlyContinue)
+    if ($dumps.Count) { L 'Arquivos de tela azul' "$($dumps.Count) em $env:windir\Minidump" }
+
+    if ($k41.Count) {
+        Head 'Desligamentos sem aviso'
+        foreach ($ev1 in ($k41 | Select-Object -First 12)) {
+            $bc = 0; try { $bc = [int64]$ev1.Properties[0].Value } catch { }
+            $motivo = if ($bc -ne 0) { 'com tela azul (código 0x{0:X})' -f $bc } else { 'sem tela azul: energia cortada, bateria, superaquecimento ou botão de ligar pressionado' }
+            '[FALHA] {0:dd/MM/yyyy HH:mm}  {1}' -f $ev1.TimeCreated, $motivo
+        }
+    }
+    if ($bsod.Count) {
+        Head 'Telas azuis'
+        foreach ($ev1 in ($bsod | Select-Object -First 10)) { '[FALHA] {0:dd/MM/yyyy HH:mm}  {1}' -f $ev1.TimeCreated, (("$($ev1.Message)" -split "`n")[0].Trim()) }
+    }
+    if ($whea.Count) {
+        Head 'Erros de hardware (WHEA)'
+        foreach ($ev1 in ($whea | Select-Object -First 8)) { '[FALHA] {0:dd/MM/yyyy HH:mm}  {1}' -f $ev1.TimeCreated, (("$($ev1.Message)" -split "`n")[0].Trim()) }
+    }
+    if ($plan.Count) {
+        Head 'Desligamentos e reinícios normais'
+        foreach ($ev1 in ($plan | Select-Object -First 10)) {
+            $pp = $ev1.Properties
+            $proc = ''; try { $proc = Split-Path ([string]$pp[0].Value) -Leaf } catch { }
+            '{0:dd/MM/yyyy HH:mm}  {1,-18} por {2} ({3})' -f $ev1.TimeCreated, ([string]$pp[4].Value), $proc, ([string]$pp[6].Value)
+        }
+    }
+
+    Head 'Diagnóstico'
+    if (-not ($k41.Count + $bsod.Count + $whea.Count)) { "[OK] Nenhum desligamento inesperado registrado nos últimos $Dias dias." }
+    else {
+        if ($bsod.Count -or ($k41.Count -gt $semTelaAzul.Count)) { '[AVISO] Houve tela azul. Causas comuns: driver com defeito, memória RAM ou disco. Rode "Dispositivos com erro", "Drivers antigos", "Teste de memória RAM" e "Reparo completo (DISM + SFC)".' }
+        if ($semTelaAzul.Count) {
+            '[AVISO] Desligou sem tela azul. Em notebook, as causas mais comuns são:'
+            '        1) superaquecimento: saídas de ar sujas/obstruídas, cooler ou pasta térmica (use em superfície firme);'
+            '        2) bateria ou carregador com defeito: veja "Relatório de bateria" e teste ligado só na tomada;'
+            '        3) queda de energia ou botão de ligar segurado.'
+        }
+        if ($whea.Count) { '[FALHA] Erros de hardware (WHEA): possível problema em processador, memória ou placa-mãe. Faça o "Teste de memória RAM".' }
+    }
+}
+
+function Get-IspInfo {
+    try {
+        $r = Invoke-RestMethod 'https://ipinfo.io/json' -TimeoutSec 15
+        L 'IP público' $r.ip
+        L 'Provedor' ($r.org -replace '^AS\d+\s+', '')
+        L 'Cidade' "$($r.city) - $($r.region) ($($r.country))"
+    } catch { '[AVISO] Não foi possível consultar o provedor: ' + $_.Exception.Message }
+}
+
+function Get-Ficha {
+    $cs = Get-CimInstance Win32_ComputerSystem
+    $os = Get-CimInstance Win32_OperatingSystem
+    $bios = Get-CimInstance Win32_BIOS
+    $bb = Get-CimInstance Win32_BaseBoard
+    $rvk = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+    $mem = @(Get-CimInstance Win32_PhysicalMemory)
+    $arr = Get-CimInstance Win32_PhysicalMemoryArray | Select-Object -First 1
+
+    Head 'Computador'
+    L 'Nome' $env:COMPUTERNAME
+    L 'Domínio / grupo' $cs.Domain
+    L 'Fabricante' $cs.Manufacturer
+    L 'Modelo' $cs.Model
+    L 'Número de série' $bios.SerialNumber
+    L 'Usuário logado' $U
+    L 'Perfil do usuário' $P
+
+    Head 'Windows'
+    L 'Sistema' $os.Caption
+    L 'Versão' ('{0} (build {1}.{2})' -f $rvk.DisplayVersion, $os.BuildNumber, $rvk.UBR)
+    L 'Arquitetura' $os.OSArchitecture
+    L 'Instalado em' ('{0:dd/MM/yyyy}' -f $os.InstallDate)
+    $idade = (Get-Date) - $os.InstallDate
+    L 'Windows instalado há' ('{0} ano(s) e {1} mês(es)' -f [int][Math]::Floor($idade.TotalDays / 365), [int][Math]::Floor(($idade.TotalDays % 365) / 30))
+    L 'Último boot' $os.LastBootUpTime
+    $up = (Get-Date) - $os.LastBootUpTime
+    L 'Ligado há' ('{0} dia(s) {1}h {2}min' -f $up.Days, $up.Hours, $up.Minutes)
+
+    Head 'Placa-mãe e BIOS'
+    L 'Placa-mãe' "$($bb.Manufacturer) $($bb.Product)"
+    L 'BIOS' "$($bios.Manufacturer) $($bios.SMBIOSBIOSVersion)"
+
+    Head 'Processador'
+    foreach ($c in Get-CimInstance Win32_Processor) {
+        L 'Modelo' $c.Name.Trim()
+        L 'Núcleos / threads' "$($c.NumberOfCores) / $($c.NumberOfLogicalProcessors)"
+    }
+
+    Head 'Memória RAM'
+    L 'Total instalado' (GB $cs.TotalPhysicalMemory)
+    if ($arr) { L 'Slots usados' ('{0} de {1}' -f $mem.Count, $arr.MemoryDevices) }
+    foreach ($m in $mem) {
+        L $m.DeviceLocator ('{0}  {1} MHz  {2}  {3}' -f (GB $m.Capacity), $m.Speed, $m.Manufacturer, ("$($m.PartNumber)").Trim())
+    }
+
+    Head 'Armazenamento'
+    $pd = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
+    if ($pd.Count) {
+        foreach ($dk in $pd) { L $dk.FriendlyName ('{0}  {1}  {2}  Saúde: {3}' -f (GB $dk.Size), $dk.MediaType, $dk.BusType, $dk.HealthStatus) }
+    } else {
+        foreach ($dk in Get-CimInstance Win32_DiskDrive) { L $dk.Model (GB $dk.Size) }
+    }
+    foreach ($v in Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3') {
+        if ($v.Size) { L "Unidade $($v.DeviceID)" ('{0} livres de {1} ({2}% usado)' -f (GB $v.FreeSpace), (GB $v.Size), [math]::Round(100 - 100 * $v.FreeSpace / $v.Size)) }
+    }
+
+    Head 'Vídeo e monitores'
+    foreach ($g in Get-CimInstance Win32_VideoController) { L 'Placa de vídeo' ('{0} (driver {1})' -f $g.Name, $g.DriverVersion) }
+    foreach ($mn in @(Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -ErrorAction SilentlyContinue)) {
+        $nome = -join ($mn.UserFriendlyName | Where-Object { $_ } | ForEach-Object { [char]$_ })
+        $serie = -join ($mn.SerialNumberID | Where-Object { $_ } | ForEach-Object { [char]$_ })
+        L 'Monitor' "$nome (série $serie)"
+    }
+
+    Head 'Rede'
+    foreach ($a in Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True') {
+        L $a.Description ('IP {0}  MAC {1}' -f (($a.IPAddress | Where-Object { $_ -notmatch ':' }) -join ', '), $a.MACAddress)
+    }
+    $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($bat) { Head 'Bateria'; L 'Carga atual' "$($bat.EstimatedChargeRemaining)%" }
+}
+'@
+
+$Suffix = @'
+
+} 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { '[!] ' + $_.Exception.Message } else { $_ } } | Out-String -Stream -Width 220
+'@
+
+# ------------------------------------------------------------------ tarefas
+# Flags: A = exige administrador | C = pede confirmação | U = abre algo na tela (sem console) | P = gera PDF ao terminar
+$Tasks = New-Object System.Collections.ArrayList
+function T([string]$Sec, [string]$Name, [string]$Desc, [string]$Flags, [scriptblock]$Code, [scriptblock]$Ask = $null) {
+    [void]$Tasks.Add([pscustomobject]@{
+        Sec = $Sec; Name = $Name; Desc = $Desc; Code = $Code; Ask = $Ask
+        Admin = $Flags.Contains('A'); Confirm = $Flags.Contains('C'); Ui = $Flags.Contains('U'); Pdf = $Flags.Contains('P')
+    })
+}
+
+# ---- Sistema e hardware
+T 'sistema' 'Verificação geral do PC' 'Analisa disco, memória, antivírus, firewall, atualizações, drivers, bateria e mais. Dá uma nota de 0 a 100.' '' {
+    Head 'Verificação geral do PC'
+    L 'Computador' $env:COMPUTERNAME
+    L 'Usuário logado' $U
+    ''
+    $lista = @(Get-Health)
+    foreach ($k in $lista) {
+        $tag = switch ($k.State) { 'ok' { '[OK]   ' } 'warn' { '[AVISO]' } default { '[FALHA]' } }
+        '{0} {1,-28} {2}' -f $tag, $k.Name, $k.Detail
+    }
+    $nota = Get-HealthScore $lista
+    $avisos = @($lista | Where-Object { $_.State -ne 'ok' }).Count
+    ''
+    ">>> Nota de saúde: $nota / 100  ($avisos ponto(s) para melhorar)"
+    if ($avisos) { 'Na tela Início, clique em "Resolver" ao lado de cada aviso.' }
+}
+T 'sistema' 'Ficha completa do computador' 'Modelo, série, placa-mãe, CPU, memórias por slot, discos, vídeo, monitores e rede.' '' { Get-Ficha }
+T 'sistema' 'Usuário logado e perfis' 'Quem está usando o PC agora e os perfis existentes na máquina.' '' {
+    Head 'Sessão'
+    L 'Usuário logado' $U
+    L 'Perfil usado nas limpezas' $P
+    L 'Painel executado por' "$env:USERDOMAIN\$env:USERNAME"
+    Head 'Perfis no computador'
+    Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special } | Sort-Object LastUseTime -Descending |
+        Format-Table @{ n = 'Perfil'; e = { $_.LocalPath } }, @{ n = 'Último uso'; e = { $_.LastUseTime } }, @{ n = 'Carregado'; e = { $_.Loaded } } -AutoSize
+}
+T 'sistema' 'Processos (maior uso de CPU)' 'Os 25 processos que mais consumiram processador.' '' {
+    Get-Process | Sort-Object CPU -Descending | Select-Object -First 25 |
+        Format-Table Name, Id, @{ n = 'CPU (s)'; e = { [math]::Round($_.CPU, 1) } }, @{ n = 'Memória (MB)'; e = { [math]::Round($_.WorkingSet64 / 1MB) } } -AutoSize
+}
+T 'sistema' 'Programas instalados' 'Nome, versão, fabricante, data de instalação e tamanho de cada programa.' '' {
+    $keys = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    $apps = @(Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and -not $_.SystemComponent -and -not $_.ParentKeyName } | Sort-Object DisplayName -Unique)
+    L 'Total de programas' $apps.Count
+    ''
+    $apps | Select-Object @{ n = 'Programa'; e = { $_.DisplayName } }, @{ n = 'Versão'; e = { $_.DisplayVersion } }, @{ n = 'Fabricante'; e = { $_.Publisher } },
+        @{ n = 'Instalado em'; e = { $dt = "$($_.InstallDate)"; if ($dt -match '^(\d{4})(\d{2})(\d{2})$') { '{0}/{1}/{2}' -f $Matches[3], $Matches[2], $Matches[1] } else { '' } } },
+        @{ n = 'Tamanho'; e = { if ($_.EstimatedSize) { '{0:N0} MB' -f ($_.EstimatedSize / 1024) } } } | Format-Table -AutoSize
+}
+T 'sistema' 'Saúde do disco (HD/SSD)' 'Estado, tipo, temperatura e desgaste dos discos (detalhes completos como admin).' '' {
+    Get-PhysicalDisk | Format-Table FriendlyName, MediaType, BusType, HealthStatus, OperationalStatus, @{ n = 'Tamanho'; e = { GB $_.Size } } -AutoSize
+    $rel = Get-PhysicalDisk | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+    if ($rel) { $rel | Format-Table DeviceId, Temperature, Wear, PowerOnHours, ReadErrorsTotal, WriteErrorsTotal -AutoSize }
+    else { 'Contadores de desgaste/temperatura exigem administrador ou não são suportados pelo disco.' }
+}
+T 'sistema' 'Relatório de bateria' 'Gera o relatório de saúde da bateria (notebooks) e abre no navegador.' '' {
+    if (-not (Get-CimInstance Win32_Battery)) { 'Nenhuma bateria encontrada neste computador.'; return }
+    $arq = Join-Path $D 'bateria.html'
+    powercfg.exe /batteryreport /output "$arq"
+    Start-Process $arq
+}
+T 'sistema' 'Gerenciador de tarefas' 'Abre o Gerenciador de Tarefas.' 'U' { Start-Process taskmgr.exe }
+T 'sistema' 'Monitor de recursos' 'CPU, disco, rede e memória por processo em tempo real.' 'U' { Start-Process resmon.exe }
+T 'sistema' 'Informações do sistema (msinfo32)' 'Abre o relatório completo do Windows.' 'U' { Start-Process msinfo32.exe }
+
+# ---- Manutenção
+T 'manut' 'Verificar arquivos do Windows (SFC)' 'Só verifica a integridade, sem alterar nada.' 'A' { Invoke-Unicode { sfc.exe /verifyonly } }
+T 'manut' 'Reparar arquivos do Windows (SFC)' 'Verifica e corrige arquivos corrompidos do sistema. Pode levar 15 minutos.' 'AC' { Invoke-Unicode { sfc.exe /scannow } }
+T 'manut' 'DISM - verificação rápida' 'Confere se a imagem do Windows está marcada como danificada.' 'A' { DISM.exe /Online /Cleanup-Image /CheckHealth }
+T 'manut' 'DISM - verificação completa' 'Procura danos na imagem do Windows (vários minutos).' 'A' { DISM.exe /Online /Cleanup-Image /ScanHealth }
+T 'manut' 'DISM - reparar imagem' 'Baixa e corrige componentes danificados. Rode antes do SFC quando o SFC falhar.' 'AC' { DISM.exe /Online /Cleanup-Image /RestoreHealth }
+T 'manut' 'Reparo completo (DISM + SFC)' 'Repara a imagem do Windows e depois os arquivos do sistema, na ordem certa. Pode levar de 30 a 60 minutos.' 'AC' {
+    Head 'Etapa 1 de 2 - DISM (imagem do Windows)'
+    DISM.exe /Online /Cleanup-Image /RestoreHealth
+    Head 'Etapa 2 de 2 - SFC (arquivos do sistema)'
+    Invoke-Unicode { sfc.exe /scannow }
+    ''
+    '>>> Reinicie o computador se algum arquivo foi corrigido.'
+}
+T 'manut' 'Verificar o disco do sistema' 'CHKDSK on-line, sem reiniciar.' 'A' { chkdsk.exe $env:SystemDrive /scan }
+T 'manut' 'Volumes e espaço' 'Espaço livre e saúde de cada unidade.' '' {
+    Get-Volume | Where-Object DriveLetter | Sort-Object DriveLetter |
+        Format-Table DriveLetter, FileSystemLabel, FileSystem, HealthStatus, @{ n = 'Livre'; e = { GB $_.SizeRemaining } }, @{ n = 'Total'; e = { GB $_.Size } } -AutoSize
+}
+T 'manut' 'Criar ponto de restauração' 'Recomendado antes de reparos. O Windows permite 1 por dia.' 'AC' {
+    Checkpoint-Computer -Description ('TM-Tech ' + (Get-Date -Format 'dd/MM/yyyy HH:mm')) -RestorePointType MODIFY_SETTINGS
+    'Ponto de restauração solicitado. Se a Proteção do Sistema estiver desativada, ative em sysdm.cpl > Proteção do Sistema.'
+}
+T 'manut' 'Erros críticos recentes' 'Eventos críticos e de erro do sistema nos últimos 2 dias.' '' {
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; Level = 1, 2; StartTime = (Get-Date).AddDays(-2) } -MaxEvents 40 -ErrorAction SilentlyContinue |
+        Format-List TimeCreated, Id, ProviderName, Message
+}
+
+# ---- Limpeza e otimização
+T 'limpeza' 'Otimização rápida (1 clique)' 'Limpa temporários do usuário logado e do Windows, cache de internet, relatórios de erro e DNS. Só apaga arquivos com mais de 24h.' 'C' {
+    Head 'Otimização rápida'
+    L 'Usuário logado' $U
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $alvos = @(
+        "$P\AppData\Local\Temp",
+        "$P\AppData\Local\Microsoft\Windows\INetCache",
+        "$P\AppData\Local\CrashDumps",
+        "$P\AppData\Local\Microsoft\Windows\WER",
+        "$P\AppData\Local\D3DSCache"
+    )
+    if ($admin) { $alvos += "$env:windir\Temp"; $alvos += "$env:ProgramData\Microsoft\Windows\WER" }
+    $tot = [int64]0; $qtd = 0; $falha = 0
+    Head 'Limpeza'
+    foreach ($a in $alvos) {
+        $r = Remove-OldFiles $a 24
+        if ($r.Count -or $r.Fail) { L (Split-Path $a -Leaf) ('{0} arquivo(s), {1:N1} MB' -f $r.Count, ($r.Bytes / 1MB)) }
+        $tot += $r.Bytes; $qtd += $r.Count; $falha += $r.Fail
+    }
+    Head 'Rede'
+    ipconfig.exe /flushdns | Where-Object { $_.Trim() } | Select-Object -Last 1
+    ''
+    '[OK] Total liberado: {0:N1} MB em {1} arquivo(s)' -f ($tot / 1MB), $qtd
+    if ($falha) { L 'Em uso (mantidos)' $falha }
+    if (-not $admin) { '[AVISO] Como administrador, a otimização também limpa os temporários do Windows.' }
+}
+T 'limpeza' 'Limpar temporários do usuário logado' 'Apaga temporários e cache de internet com mais de 24h do perfil de quem está logado, não do admin.' 'C' {
+    Head 'Limpeza de temporários'
+    L 'Usuário' $U
+    L 'Perfil' $P
+    $alvos = @("$P\AppData\Local\Temp", "$P\AppData\Local\Microsoft\Windows\INetCache", "$P\AppData\Local\CrashDumps")
+    $tot = 0; $qtd = 0; $falha = 0
+    foreach ($a in $alvos) {
+        $r = Remove-OldFiles $a 24
+        L (Split-Path $a -Leaf) ('{0} arquivo(s), {1:N1} MB' -f $r.Count, ($r.Bytes / 1MB))
+        $tot += $r.Bytes; $qtd += $r.Count; $falha += $r.Fail
+    }
+    ''
+    L 'Total liberado' ('{0:N1} MB em {1} arquivo(s)' -f ($tot / 1MB), $qtd)
+    if ($falha) { L 'Em uso (mantidos)' $falha }
+}
+T 'limpeza' 'Limpar temporários do Windows' 'Apaga arquivos com mais de 24h em C:\Windows\Temp.' 'AC' {
+    $r = Remove-OldFiles "$env:windir\Temp" 24
+    L 'Arquivos removidos' $r.Count
+    L 'Liberado' ('{0:N1} MB' -f ($r.Bytes / 1MB))
+    if ($r.Fail) { L 'Em uso (mantidos)' $r.Fail }
+}
+T 'limpeza' 'Limpeza de componentes do Windows' 'Remove versões antigas de atualizações (WinSxS). Pode demorar.' 'AC' { DISM.exe /Online /Cleanup-Image /StartComponentCleanup }
+T 'limpeza' 'Limpeza de disco avançada' 'Abre a Limpeza de Disco do Windows na unidade do sistema.' 'U' { Start-Process cleanmgr.exe -ArgumentList ('/d ' + $env:SystemDrive.TrimEnd(':')) }
+T 'limpeza' 'Sensor de armazenamento' 'Configurações de limpeza automática do Windows.' 'U' { Start-Process 'ms-settings:storagesense' }
+T 'limpeza' 'Programas na inicialização' 'O que abre junto com o Windows e deixa o PC lento.' '' {
+    Get-CimInstance Win32_StartupCommand | Sort-Object Name | Format-Table Name, User, Location, Command -AutoSize
+}
+T 'limpeza' 'Processos por memória' 'Os 20 processos que mais usam RAM.' '' {
+    Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 20 |
+        Format-Table Name, Id, @{ n = 'Memória (MB)'; e = { [math]::Round($_.WorkingSet64 / 1MB) } } -AutoSize
+}
+T 'limpeza' 'Configurar inicialização' 'Ligar/desligar apps que iniciam com o Windows.' 'U' { Start-Process 'ms-settings:startupapps' }
+T 'limpeza' 'Otimizar unidades' 'Desfragmentação (HD) e TRIM (SSD).' 'U' { Start-Process dfrgui.exe }
+T 'limpeza' 'Plano de energia' 'Mostra o plano de energia ativo e os disponíveis.' '' { powercfg.exe /list }
+T 'limpeza' 'Opções de energia' 'Abre as opções de energia.' 'U' { Start-Process powercfg.cpl }
+
+# ---- Rede
+T 'rede' 'Informações de rede' 'IP, gateway, DNS, MAC e velocidade de cada adaptador.' '' {
+    foreach ($c in Get-NetIPConfiguration | Where-Object { $_.IPv4Address }) {
+        $ad = Get-NetAdapter -InterfaceIndex $c.InterfaceIndex -ErrorAction SilentlyContinue
+        Head $c.InterfaceAlias
+        L 'Descrição' $c.InterfaceDescription
+        L 'Status / velocidade' "$($ad.Status) / $($ad.LinkSpeed)"
+        L 'MAC' $ad.MacAddress
+        L 'IPv4' (($c.IPv4Address | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" }) -join ', ')
+        L 'Gateway' (($c.IPv4DefaultGateway | ForEach-Object NextHop) -join ', ')
+        L 'DNS' (($c.DNSServer | Where-Object AddressFamily -eq 2 | ForEach-Object { $_.ServerAddresses }) -join ', ')
+        L 'Rede' $c.NetProfile.Name
+    }
+}
+T 'rede' 'Testes de conectividade' 'Gateway, DNS, internet e serviços do Microsoft 365, com diagnóstico.' '' {
+    Head 'Rede local'
+    $gw = (Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1).IPv4DefaultGateway.NextHop
+    if ($gw) {
+        $ok = $false; try { $ok = ((New-Object Net.NetworkInformation.Ping).Send($gw, 1500).Status -eq 'Success') } catch { }
+        (Mark $ok) + " Gateway $gw"
+    } else { '[FALHA] Nenhum gateway configurado: cabo, Wi-Fi ou DHCP.' }
+    Head 'DNS'
+    try { $r = [Net.Dns]::GetHostAddresses('www.microsoft.com'); (Mark $true) + ' Resolução de nomes (' + $r[0].IPAddressToString + ')' }
+    catch { (Mark $false) + ' DNS não respondeu: limpe o cache DNS ou verifique o servidor DNS.' }
+    Head 'Internet e Microsoft 365'
+    $alvos = @(
+        @('Internet (HTTPS)', 'www.microsoft.com', 443),
+        @('Login Microsoft 365', 'login.microsoftonline.com', 443),
+        @('Outlook / Exchange', 'outlook.office365.com', 443),
+        @('Teams', 'teams.microsoft.com', 443),
+        @('OneDrive / SharePoint', 'www.office.com', 443),
+        @('Windows Update', 'download.windowsupdate.com', 443)
+    )
+    foreach ($a in $alvos) {
+        $t = Test-Tcp $a[1] $a[2] 3000
+        if ($t.Ok) { (Mark $true) + (' {0,-24} {1} ms' -f $a[0], $t.Ms) } else { (Mark $false) + (' {0,-24} {1}' -f $a[0], $t.Msg) }
+    }
+}
+T 'rede' 'Latência e perda de pacotes' '10 pings no gateway e na internet (1.1.1.1).' '' {
+    $gw = (Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1).IPv4DefaultGateway.NextHop
+    if ($gw) { Head "Gateway $gw"; ping.exe -n 10 $gw }
+    Head 'Internet 1.1.1.1'; ping.exe -n 10 1.1.1.1
+}
+T 'rede' 'Provedor e IP público' 'IP público, provedor de internet e cidade, mostrados aqui no painel.' '' { Get-IspInfo }
+T 'rede' 'Teste de porta (servidor / ERP)' 'Testa se um servidor responde em uma porta TCP (SQL 1433, Oracle 1521...).' 'U' { Show-TcpDialog }
+T 'rede' 'Teste de velocidade' 'Mede ping, download e upload aqui no painel, sem abrir o navegador (servidor Cloudflare).' '' {
+    Head 'Provedor'
+    Get-IspInfo
+    Head 'Latência'
+    $tempos = @()
+    foreach ($i in 1..6) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        try { $cl = New-Object Net.Sockets.TcpClient; $cl.Connect('speed.cloudflare.com', 443); $cl.Close(); $tempos += $sw.Elapsed.TotalMilliseconds } catch { }
+    }
+    if ($tempos.Count -gt 1) {
+        $tempos = @($tempos | Select-Object -Skip 1)
+        $med = ($tempos | Measure-Object -Average).Average
+        L 'Ping' ('{0:N0} ms   (variação {1:N0} ms)' -f $med, (($tempos | Measure-Object -Maximum).Maximum - ($tempos | Measure-Object -Minimum).Minimum))
+    } else { '[FALHA] Sem resposta do servidor de teste.'; return }
+    $wc = New-Object Net.WebClient
+    Head 'Download'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $dados = $wc.DownloadData('https://speed.cloudflare.com/__down?bytes=2000000')
+    $mbps = ($dados.Length * 8 / 1e6) / [Math]::Max(0.05, $sw.Elapsed.TotalSeconds)
+    $tam = [int][Math]::Min(60e6, [Math]::Max(5e6, $mbps * 1e6 / 8 * 8))
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $dados = $wc.DownloadData("https://speed.cloudflare.com/__down?bytes=$tam")
+    $down = ($dados.Length * 8 / 1e6) / $sw.Elapsed.TotalSeconds
+    L 'Download' ('{0:N1} Mbps   ({1:N0} MB em {2:N1} s)' -f $down, ($dados.Length / 1MB), $sw.Elapsed.TotalSeconds)
+    Head 'Upload'
+    $tamUp = [int][Math]::Min(25e6, [Math]::Max(2e6, $down * 1e6 / 8 * 3))
+    $buf = New-Object byte[] $tamUp
+    (New-Object Random).NextBytes($buf)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        [void]$wc.UploadData('https://speed.cloudflare.com/__up', 'POST', $buf)
+        $up = ($tamUp * 8 / 1e6) / $sw.Elapsed.TotalSeconds
+        L 'Upload' ('{0:N1} Mbps   ({1:N0} MB em {2:N1} s)' -f $up, ($tamUp / 1MB), $sw.Elapsed.TotalSeconds)
+    } catch { '[AVISO] Upload não medido: ' + $_.Exception.Message }
+    Head 'Resultado'
+    if ($down -ge 50) { '[OK] Internet boa para trabalho, vídeo e reuniões.' }
+    elseif ($down -ge 10) { '[AVISO] Internet razoável. Reuniões com vídeo podem travar se várias pessoas usarem ao mesmo tempo.' }
+    else { '[FALHA] Internet lenta. Teste perto do roteador ou no cabo; se continuar, acione o provedor com este resultado.' }
+    'Dica: no Wi-Fi o resultado depende do sinal. Compare com o teste no cabo.'
+}
+T 'rede' 'Limpar cache de DNS' 'Resolve sites que não abrem após mudança de servidor.' 'A' { ipconfig.exe /flushdns }
+T 'rede' 'Reset de rede (IP, Winsock e DNS)' 'Restaura a pilha de rede. Exige reiniciar. Em acesso remoto, a conexão pode cair após reiniciar.' 'AC' {
+    Head 'Winsock'; netsh.exe winsock reset
+    Head 'TCP/IP'; netsh.exe int ip reset
+    Head 'DNS'; ipconfig.exe /flushdns; ipconfig.exe /registerdns
+    ''
+    '>>> Reinicie o computador para concluir o reset de rede.'
+}
+T 'rede' 'Renovar IP (DHCP)' 'Libera e pede novo IP. A conexão cai por alguns segundos (cuidado em acesso remoto).' 'AC' { ipconfig.exe /release; ipconfig.exe /renew }
+T 'rede' 'Wi-Fi: sinal e rede' 'Rede conectada, sinal, canal e velocidade do Wi-Fi.' '' { netsh.exe wlan show interfaces }
+T 'rede' 'Conexões TCP ativas' 'Conexões abertas com o nome do programa.' '' {
+    $procs = @{}; Get-Process | ForEach-Object { $procs[$_.Id] = $_.Name }
+    Get-NetTCPConnection -State Established | Sort-Object RemoteAddress | Select-Object -First 150 |
+        Format-Table LocalPort, RemoteAddress, RemotePort, @{ n = 'Programa'; e = { $procs[[int]$_.OwningProcess] } } -AutoSize
+}
+T 'rede' 'Rotas' 'Tabela de rotas (útil com VPN).' '' { route.exe print -4 }
+T 'rede' 'Abrir conexões de rede' 'Abre o painel de adaptadores de rede.' 'U' { Start-Process ncpa.cpl }
+
+# ---- Impressoras
+T 'impressoras' 'Listar impressoras' 'Fabricante, modelo, porta/IP, status, versão e data do driver e impressora padrão.' '' {
+    $padrao = (Get-CimInstance Win32_Printer -Filter 'Default=True').Name
+    $drv = @{}; Get-PrinterDriver -ErrorAction SilentlyContinue | ForEach-Object { $drv[$_.Name] = $_ }
+    $portas = @{}; Get-PrinterPort -ErrorAction SilentlyContinue | ForEach-Object { $portas[$_.Name] = $_ }
+    $lista = @(Get-Printer | Sort-Object Name)
+    L 'Impressoras instaladas' $lista.Count
+    L 'Impressora padrão' $padrao
+    foreach ($pr in $lista) {
+        $d = $drv[$pr.DriverName]; $po = $portas[$pr.PortName]
+        Head $pr.Name
+        L 'Fabricante' $(if ($d -and $d.Manufacturer) { $d.Manufacturer } else { '-' })
+        L 'Modelo (driver)' $pr.DriverName
+        if ($d) {
+            L 'Versão do driver' (Format-DriverVersion $d.DriverVersion)
+            if ($d.DriverDate) { L 'Data do driver' ('{0:dd/MM/yyyy}' -f $d.DriverDate) }
+        }
+        $ipTxt = if ($po -and $po.PrinterHostAddress) { "  (IP $($po.PrinterHostAddress))" } else { '' }
+        L 'Porta' ("$($pr.PortName)" + $ipTxt)
+        L 'Tipo' $(if ("$($pr.Type)" -eq 'Connection') { 'Conectada de um servidor' } elseif ($ipTxt) { 'Rede (IP)' } else { 'Local / virtual' })
+        L 'Compartilhada' $(if ($pr.Shared) { "sim ($($pr.ShareName))" } else { 'não' })
+        L 'Status' $pr.PrinterStatus
+        L 'Padrão' $(if ($pr.Name -eq $padrao) { 'SIM' } else { 'não' })
+    }
+}
+T 'impressoras' 'Filas de impressão' 'Trabalhos aguardando em cada impressora.' '' {
+    $jobs = Get-Printer | ForEach-Object { Get-PrintJob -PrinterName $_.Name -ErrorAction SilentlyContinue }
+    if ($jobs) { $jobs | Format-Table PrinterName, Id, DocumentName, UserName, JobStatus, SubmittedTime -AutoSize } else { 'Nenhum trabalho na fila.' }
+}
+T 'impressoras' 'Destravar fila de impressão' 'Para o spooler, apaga trabalhos travados e reinicia. Resolve "impressora não imprime".' 'AC' {
+    Head 'Parando o spooler'
+    Stop-Service Spooler -Force
+    $pasta = Join-Path $env:windir 'System32\spool\PRINTERS'
+    $arqs = @(Get-ChildItem -LiteralPath $pasta -File -Force -ErrorAction SilentlyContinue)
+    $arqs | Remove-Item -Force -ErrorAction SilentlyContinue
+    L 'Arquivos de fila removidos' $arqs.Count
+    Head 'Iniciando o spooler'
+    Start-Service Spooler
+    L 'Spooler' (Get-Service Spooler).Status
+    'Fila destravada. Peça ao usuário para imprimir de novo.'
+}
+T 'impressoras' 'Reiniciar spooler' 'Reinicia o serviço de impressão sem apagar a fila.' 'AC' { Restart-Service Spooler -Force; L 'Spooler' (Get-Service Spooler).Status }
+T 'impressoras' 'Cancelar todos os trabalhos' 'Cancela todos os documentos de todas as filas.' 'AC' {
+    $n = 0
+    Get-Printer | ForEach-Object { Get-PrintJob -PrinterName $_.Name -ErrorAction SilentlyContinue } | ForEach-Object { $_ | Remove-PrintJob; $n++ }
+    L 'Trabalhos cancelados' $n
+}
+T 'impressoras' 'Testar impressoras de rede' 'Verifica se cada impressora com IP responde (porta 9100/RAW).' '' {
+    $portas = Get-PrinterPort | Where-Object { $_.PrinterHostAddress }
+    if (-not $portas) { 'Nenhuma impressora de rede com IP encontrada.'; return }
+    foreach ($pp in $portas) {
+        $prt = (Get-Printer | Where-Object PortName -eq $pp.Name | Select-Object -First 1).Name
+        $porta = if ($pp.PortNumber) { [int]$pp.PortNumber } else { 9100 }
+        $t = Test-Tcp $pp.PrinterHostAddress $porta 2500
+        (Mark $t.Ok) + (' {0,-35} {1}:{2}  {3}' -f $prt, $pp.PrinterHostAddress, $porta, $(if ($t.Ok) { "$($t.Ms) ms" } else { $t.Msg }))
+    }
+}
+T 'impressoras' 'Drivers de impressão' 'Drivers instalados e versões.' '' { Get-PrinterDriver | Sort-Object Name | Format-Table Name, Manufacturer, DriverVersion -AutoSize }
+T 'impressoras' 'Configurações de impressoras' 'Abre impressoras e scanners do Windows.' 'U' { Start-Process 'ms-settings:printers' }
+
+# ---- Microsoft 365
+T 'm365' 'Vínculo com a Microsoft (Entra/Intune)' 'Mostra se o PC está no Entra ID, no domínio e no Intune.' '' {
+    $st = dsregcmd.exe /status
+    Head 'Resumo'
+    $st | Select-String 'AzureAdJoined|DomainJoined|WorkplaceJoined|EnterpriseJoined|TenantName|DeviceId|AzureAdPrt |MdmUrl|DomainName' | ForEach-Object { $_.Line.Trim() }
+    Head 'Detalhes'
+    $st
+}
+T 'm365' 'Sincronizar com o Intune' 'Força a sincronização de políticas e apps do Intune.' 'A' {
+    $tk = Get-ScheduledTask -TaskName 'PushLaunch' -ErrorAction SilentlyContinue | Where-Object TaskPath -like '\Microsoft\Windows\EnterpriseMgmt\*'
+    if ($tk) { $tk | Start-ScheduledTask; '[OK] Sincronização de políticas iniciada.' } else { 'Este PC não está registrado no Intune (tarefa PushLaunch não encontrada).' }
+    if (Get-Service IntuneManagementExtension -ErrorAction SilentlyContinue) {
+        Restart-Service IntuneManagementExtension -Force
+        '[OK] Intune Management Extension reiniciado (apps e scripts).'
+    }
+}
+T 'm365' 'Limpar cache do Teams' 'Fecha o Teams do usuário logado e apaga o cache (novo e clássico). Conversas não são perdidas.' 'C' {
+    Head 'Fechando o Teams'
+    foreach ($pr in Get-CimInstance Win32_Process -Filter "Name='ms-teams.exe' OR Name='Teams.exe'") {
+        $o = Invoke-CimMethod -InputObject $pr -MethodName GetOwner
+        if ("$($o.Domain)\$($o.User)" -eq $U -or $o.User -eq ($U -split '\\')[-1]) {
+            Stop-Process -Id $pr.ProcessId -Force -ErrorAction SilentlyContinue; "Fechado: $($pr.Name) ($($pr.ProcessId))"
+        }
+    }
+    Start-Sleep -Seconds 2
+    Head 'Apagando cache'
+    $novo = "$P\AppData\Local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams"
+    $classico = "$P\AppData\Roaming\Microsoft\Teams"
+    $alvos = @($novo)
+    foreach ($s in 'Cache', 'blob_storage', 'databases', 'GPUCache', 'IndexedDB', 'Local Storage', 'tmp', 'Code Cache', 'Service Worker') { $alvos += (Join-Path $classico $s) }
+    $achou = $false
+    foreach ($a in $alvos) {
+        if (Test-Path -LiteralPath $a) { $achou = $true; Remove-Item -LiteralPath $a -Recurse -Force -ErrorAction SilentlyContinue; "Limpo: $a" }
+    }
+    if (-not $achou) { "Nenhum cache do Teams encontrado no perfil $P." } else { ''; 'Pronto. Peça ao usuário para abrir o Teams novamente.' }
+}
+T 'm365' 'Outlook e Teams em execução' 'Processos do Outlook e Teams com uso de memória.' '' {
+    $x = Get-Process -Name outlook, ms-teams, Teams -ErrorAction SilentlyContinue
+    if ($x) { $x | Format-Table Name, Id, @{ n = 'Memória (MB)'; e = { [math]::Round($_.WorkingSet64 / 1MB) } } -AutoSize } else { 'Outlook e Teams não estão abertos.' }
+}
+T 'm365' 'Acesso corporativo / Intune' 'Abre Contas > Acessar trabalho ou escola.' 'U' { Start-Process 'ms-settings:workplace' }
+T 'm365' 'Reparar Office' 'Abre Programas e Recursos (Office > Alterar > Reparo rápido).' 'U' { Start-Process appwiz.cpl }
+
+# ---- Segurança e drivers
+T 'seguranca' 'Status do Defender' 'Antivírus, proteção em tempo real e data das assinaturas.' '' {
+    Get-MpComputerStatus | Format-List AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureLastUpdated, QuickScanEndTime, FullScanEndTime
+}
+T 'seguranca' 'Abrir Segurança do Windows' 'Antivírus, firewall e proteção do dispositivo.' 'U' { Start-Process 'windowsdefender:' }
+T 'seguranca' 'Status do firewall' 'Perfis de domínio, privado e público.' '' { Get-NetFirewallProfile | Format-Table Name, Enabled, DefaultInboundAction -AutoSize }
+T 'seguranca' 'Atualizar assinaturas do Defender' 'Baixa as definições de vírus mais recentes.' 'A' { Update-MpSignature; '[OK] Assinaturas atualizadas.'; (Get-MpComputerStatus).AntivirusSignatureLastUpdated }
+T 'seguranca' 'Verificação rápida do Defender' 'Varredura rápida de vírus (alguns minutos).' 'AC' { Start-MpScan -ScanType QuickScan; '[OK] Verificação rápida concluída.'; Get-MpThreatDetection | Select-Object -First 10 | Format-List }
+T 'seguranca' 'Atualizações pendentes' 'Consulta o Windows Update (pode levar alguns minutos).' '' {
+    $s = New-Object -ComObject Microsoft.Update.Session
+    $r = $s.CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0')
+    if ($r.Updates.Count -eq 0) { '[OK] Nenhuma atualização pendente.' } else { foreach ($x in $r.Updates) { '- ' + $x.Title } }
+}
+T 'seguranca' 'Atualizações instaladas' 'Últimas 30 atualizações do Windows.' '' { Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 30 | Format-Table HotFixID, Description, InstalledOn -AutoSize }
+T 'seguranca' 'Abrir Windows Update' 'Procurar e instalar atualizações e drivers.' 'U' { Start-Process 'ms-settings:windowsupdate' }
+T 'seguranca' 'Dispositivos com erro' 'Hardware com problema, com o significado do código de erro e a dica do que fazer.' '' {
+    $codigos = @{ 1 = 'não configurado corretamente'; 3 = 'driver corrompido ou falta de memória'; 10 = 'não pode iniciar'; 12 = 'recursos insuficientes'; 14 = 'reinicie o computador'; 18 = 'reinstale o driver'; 19 = 'registro corrompido'; 24 = 'não presente ou sem driver'; 28 = 'driver não instalado'; 29 = 'desativado na BIOS'; 31 = 'não funciona corretamente'; 32 = 'serviço do driver desativado'; 37 = 'falha ao iniciar o driver'; 39 = 'driver corrompido ou ausente'; 43 = 'parou por erro (comum em USB)'; 48 = 'driver bloqueado'; 52 = 'assinatura do driver inválida' }
+    $x = @(Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -and $_.ConfigManagerErrorCode -ne 22 -and $_.ConfigManagerErrorCode -ne 45 })
+    if (-not $x.Count) { '[OK] Nenhum dispositivo com erro.'; return }
+    foreach ($d in $x) {
+        $cod = [int]$d.ConfigManagerErrorCode
+        '[FALHA] ' + $d.Name
+        L '   Classe' $d.PNPClass
+        L '   Código' ("$cod - " + $(if ($codigos.ContainsKey($cod)) { $codigos[$cod] } else { 'erro' }))
+        L '   ID do hardware' $d.PNPDeviceID
+    }
+    ''
+    'Dica: selecione o nome do dispositivo e clique em "Pesquisar erro", ou use "Procurar drivers no Windows Update".'
+}
+T 'seguranca' 'Drivers instalados' 'Drivers de terceiros com versão e data.' '' {
+    Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -and $_.DriverProviderName -ne 'Microsoft' } | Sort-Object DeviceClass, DeviceName |
+        Format-Table DeviceClass, DeviceName, DriverProviderName, DriverVersion, @{ n = 'Data'; e = { if ($_.DriverDate) { $_.DriverDate.ToString('dd/MM/yyyy') } } } -AutoSize
+}
+T 'seguranca' 'Backup dos drivers' 'Exporta todos os drivers de terceiros para a pasta de dados do TM TECH.' 'A' {
+    $dest = Join-Path $D ('Drivers-' + $env:COMPUTERNAME + '-' + (Get-Date -Format 'yyyyMMdd-HHmm'))
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    pnputil.exe /export-driver * "$dest"
+    ''; "Backup salvo em: $dest"
+    Start-Process explorer.exe $dest
+}
+T 'seguranca' 'Gerenciador de dispositivos' 'Abre o Gerenciador de Dispositivos.' 'U' { Start-Process devmgmt.msc }
+
+# ---- Servidores e ERP
+T 'servidores' 'Testar conexão (SQL / ERP)' 'Janela de teste: informe IP e porta e veja se é rede, servidor ou configuração.' 'U' { Show-TcpDialog }
+T 'servidores' 'Testar lista de servidores' 'Testa de uma vez todos os servidores cadastrados em servidores.txt.' '' {
+    $lista = @(Get-ServerList (Join-Path $D 'servidores.txt'))
+    if (-not $lista.Count) { 'Lista vazia. Use "Editar lista de servidores".'; return }
+    foreach ($sv in $lista) {
+        $t = Test-Tcp $sv.Host $sv.Port 3000
+        (Mark $t.Ok) + (' {0,-28} {1}:{2}  {3}' -f $sv.Name, $sv.Host, $sv.Port, $(if ($t.Ok) { "$($t.Ms) ms" } else { $t.Msg }))
+    }
+}
+T 'servidores' 'Editar lista de servidores' 'Abre servidores.txt no Bloco de Notas (Nome;Host;Porta).' 'U' { Start-Process notepad.exe -ArgumentList ('"{0}"' -f $ServersFile) }
+T 'servidores' 'Unidades de rede mapeadas' 'Pastas de rede (ex.: servidor de arquivos) do usuário que executa o painel.' '' {
+    $m = Get-SmbMapping -ErrorAction SilentlyContinue
+    if ($m) { $m | Format-Table LocalPath, RemotePath, Status -AutoSize } else { net.exe use }
+}
+T 'servidores' 'Serviços automáticos parados' 'Serviços que deveriam estar rodando e não estão.' '' {
+    $x = Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State<>'Running'" | Where-Object { $_.Name -notmatch '^(gupdate|edgeupdate|sppsvc|RemoteRegistry|MapsBroker|tiledatamodelsvc|WbioSrvc|CDPSvc)' }
+    if ($x) { $x | Format-Table Name, DisplayName, State, ExitCode -AutoSize } else { '[OK] Todos os serviços automáticos estão rodando.' }
+}
+T 'servidores' 'Todos os serviços' 'Lista completa de serviços do Windows.' '' { Get-Service | Sort-Object Status, Name | Format-Table Status, Name, DisplayName -AutoSize }
+
+# ---- Licenciamento (somente licenças válidas)
+T 'licenca' 'Status da ativação do Windows' 'Mostra se o Windows está ativado e até quando.' '' { cscript.exe //Nologo "$env:windir\System32\slmgr.vbs" /xpr }
+T 'licenca' 'Detalhes da licença do Windows' 'Canal, edição e chave parcial instalada.' '' { cscript.exe //Nologo "$env:windir\System32\slmgr.vbs" /dlv }
+T 'licenca' 'Edição do Windows' 'Edição atual instalada.' 'A' { DISM.exe /Online /Get-CurrentEdition }
+T 'licenca' 'Licenças instaladas (diagnóstico)' 'Produtos com chave e situação da licença.' '' {
+    Get-CimInstance SoftwareLicensingProduct -Filter 'PartialProductKey IS NOT NULL' |
+        Format-Table Name, @{ n = 'Situação'; e = { switch ($_.LicenseStatus) { 0 { 'Sem licença' } 1 { 'Ativado' } 2 { 'Período inicial' } 3 { 'Período extra' } 4 { 'Não original' } 5 { 'Notificação' } default { $_.LicenseStatus } } } }, PartialProductKey -AutoSize
+}
+T 'licenca' 'Inserir chave original do Windows' 'Abre Ativação nas configurações.' 'U' { Start-Process 'ms-settings:activation' }
+T 'licenca' 'Ativar Windows com a licença instalada' 'Tenta ativar com a chave já instalada.' 'AC' { cscript.exe //Nologo "$env:windir\System32\slmgr.vbs" /ato }
+T 'licenca' 'Status do Office (volume)' 'Licenças do Office por volume (OSPP).' '' {
+    $base = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+    $ospp = foreach ($b in $base) { foreach ($r in 'Microsoft Office\Office16\OSPP.VBS', 'Microsoft Office\root\Office16\OSPP.VBS', 'Microsoft Office\Office15\OSPP.VBS') { $f = Join-Path $b $r; if (Test-Path $f) { $f } } }
+    $ospp = $ospp | Select-Object -First 1
+    if (-not $ospp) { 'OSPP.VBS não encontrado. O Microsoft 365 é ativado pela conta do usuário (Arquivo > Conta).' } else { cscript.exe //Nologo "$ospp" /dstatus }
+}
+T 'licenca' 'Ativar Office (volume autorizado)' 'Ativa o Office por volume com a licença da empresa.' 'AC' {
+    $base = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+    $ospp = foreach ($b in $base) { foreach ($r in 'Microsoft Office\Office16\OSPP.VBS', 'Microsoft Office\root\Office16\OSPP.VBS', 'Microsoft Office\Office15\OSPP.VBS') { $f = Join-Path $b $r; if (Test-Path $f) { $f } } }
+    $ospp = $ospp | Select-Object -First 1
+    if (-not $ospp) { 'OSPP.VBS não encontrado. O Microsoft 365 é ativado pela conta do usuário.' } else { cscript.exe //Nologo "$ospp" /act }
+}
+T 'licenca' 'Definir servidor KMS da empresa' 'Somente o servidor KMS autorizado pela sua organização.' 'AC' {
+    cscript.exe //Nologo "$env:windir\System32\slmgr.vbs" /skms $In
+} {
+    $v = [Microsoft.VisualBasic.Interaction]::InputBox('Informe somente o servidor KMS autorizado pela sua organização (ex.: kms.empresa.local)', 'KMS corporativo', '')
+    if ($v -match '^[a-zA-Z0-9][a-zA-Z0-9.\-]*(:\d{1,5})?$') { $v } else { $null }
+}
+T 'licenca' 'Conta Microsoft 365' 'Abre a página de serviços e assinaturas da conta.' 'U' { Start-Process 'https://account.microsoft.com/services' }
+
+# ---- Detalhes (abertos ao clicar nos indicadores do topo)
+T 'sistema' 'Exame completo do PC (PDF)' 'Ficha, nota de saúde, desligamentos, discos, bateria, drivers e erros num relatório PDF profissional.' 'P' {
+    Get-Ficha
+    Head 'Saúde do computador'
+    $lista = @(Get-Health)
+    foreach ($k in $lista) {
+        $tag = switch ($k.State) { 'ok' { '[OK]   ' } 'warn' { '[AVISO]' } default { '[FALHA]' } }
+        '{0} {1,-28} {2}' -f $tag, $k.Name, $k.Detail
+    }
+    ''
+    '>>> Nota de saúde: {0} / 100' -f (Get-HealthScore $lista)
+    Get-ShutdownReport 30
+    Head 'Discos: saúde e desgaste'
+    Get-PhysicalDisk | Format-Table FriendlyName, MediaType, BusType, HealthStatus, @{ n = 'Tamanho'; e = { GB $_.Size } } -AutoSize | Out-String -Width 200
+    $rel = Get-PhysicalDisk | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+    if ($rel) { $rel | Format-Table DeviceId, Temperature, Wear, PowerOnHours, ReadErrorsTotal, WriteErrorsTotal -AutoSize | Out-String -Width 200 }
+    Head 'Dispositivos com erro'
+    $x = @(Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -and $_.ConfigManagerErrorCode -ne 22 })
+    if ($x.Count) { foreach ($d in $x) { '[FALHA] {0} (código {1})' -f $d.Name, $d.ConfigManagerErrorCode } } else { '[OK] Nenhum dispositivo com erro.' }
+    Head 'Programas que iniciam com o Windows'
+    Get-CimInstance Win32_StartupCommand | Sort-Object Name | Format-Table Name, Location -AutoSize | Out-String -Width 200
+    ''
+    '>>> Exame concluído. O PDF abre automaticamente.'
+}
+T 'sistema' 'Investigar desligamentos inesperados' 'Desligou ou reiniciou sozinho? Separa tela azul, falta de energia/bateria, superaquecimento e desligamento pelo Windows.' '' { Get-ShutdownReport 30 }
+T 'sistema' 'Gerenciador de processos' 'Processos com CPU, memória, fabricante, versão e caminho. Filtrar, ordenar, finalizar e pesquisar.' 'U' { Show-ProcessManager }
+T 'sistema' 'Dispositivos e drivers (lista completa)' 'Todos os dispositivos com fabricante, versão e data do driver. Erros aparecem primeiro.' 'U' { Show-DeviceList }
+T 'sistema' 'Detalhes do processador' 'Modelo, núcleos, velocidade, cache, temperatura e processos que mais usam CPU agora.' '' {
+    foreach ($p0 in @(Get-CimInstance Win32_Processor)) {
+        Head 'Processador'
+        L 'Modelo' $p0.Name.Trim()
+        L 'Fabricante' $p0.Manufacturer
+        L 'Núcleos / threads' "$($p0.NumberOfCores) / $($p0.NumberOfLogicalProcessors)"
+        L 'Velocidade máxima' ('{0:N2} GHz' -f ($p0.MaxClockSpeed / 1000))
+        L 'Velocidade atual' ('{0:N2} GHz' -f ($p0.CurrentClockSpeed / 1000))
+        L 'Cache L2 / L3' ('{0:N0} KB / {1:N0} KB' -f $p0.L2CacheSize, $p0.L3CacheSize)
+        L 'Uso agora' "$($p0.LoadPercentage)%"
+        L 'Soquete' $p0.SocketDesignation
+        L 'Virtualização na BIOS' $(if ($p0.VirtualizationFirmwareEnabled) { 'ativada' } else { 'desativada' })
+    }
+    Head 'Temperatura'
+    try {
+        $tz = @(Get-CimInstance -Namespace root\wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop)
+        foreach ($z in $tz) { L ($z.InstanceName -replace '^.*\\', '') ('{0:N0} °C' -f (($z.CurrentTemperature / 10) - 273.15)) }
+    } catch { 'Sensor de temperatura não informado pelo Windows neste equipamento (no Modo Técnico alguns modelos mostram).' }
+    Head 'Processos que mais usam CPU agora'
+    $antes = @{}
+    foreach ($pr in Get-Process) { try { $antes[$pr.Id] = $pr.TotalProcessorTime.TotalMilliseconds } catch { } }
+    Start-Sleep -Milliseconds 1000
+    $cores = [Environment]::ProcessorCount
+    $lista = foreach ($pr in Get-Process) {
+        if ($pr.Id -eq 0 -or -not $antes.ContainsKey($pr.Id)) { continue }
+        $uso = 0.0; try { $uso = [Math]::Round(($pr.TotalProcessorTime.TotalMilliseconds - $antes[$pr.Id]) / 10 / $cores, 1) } catch { }
+        $desc = ''; try { $desc = [string]$pr.Description } catch { }
+        [pscustomobject]@{ Processo = $pr.ProcessName; PID = $pr.Id; 'CPU %' = $uso; 'Memória (MB)' = [Math]::Round($pr.WorkingSet64 / 1MB); Descrição = $desc }
+    }
+    $lista | Sort-Object 'CPU %' -Descending | Select-Object -First 15 | Format-Table -AutoSize
+}
+T 'sistema' 'Detalhes da memória RAM' 'Uso, cada pente de memória (marca, modelo, velocidade, tipo) e processos que mais usam RAM.' '' {
+    $os = Get-CimInstance Win32_OperatingSystem
+    $cs = Get-CimInstance Win32_ComputerSystem
+    $usada = ($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) * 1KB
+    Head 'Uso da memória'
+    L 'Total' (GB $cs.TotalPhysicalMemory)
+    L 'Em uso' ('{0} ({1:N0}%)' -f (GB $usada), (100 * $usada / ($os.TotalVisibleMemorySize * 1KB)))
+    L 'Livre' (GB ($os.FreePhysicalMemory * 1KB))
+    L 'Memória virtual em uso' ('{0} de {1}' -f (GB (($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) * 1KB)), (GB ($os.TotalVirtualMemorySize * 1KB)))
+    Head 'Pentes de memória'
+    $arr = Get-CimInstance Win32_PhysicalMemoryArray | Select-Object -First 1
+    $mem = @(Get-CimInstance Win32_PhysicalMemory)
+    if ($arr) {
+        L 'Slots usados' ('{0} de {1}' -f $mem.Count, $arr.MemoryDevices)
+        if ($arr.MaxCapacityEx) { L 'Máximo suportado' ('{0:N0} GB' -f ($arr.MaxCapacityEx / 1MB)) }
+    }
+    $tipos = @{ 20 = 'DDR'; 21 = 'DDR2'; 24 = 'DDR3'; 26 = 'DDR4'; 30 = 'LPDDR4'; 34 = 'DDR5'; 35 = 'LPDDR5' }
+    foreach ($m in $mem) {
+        $tipo = if ($tipos.ContainsKey([int]$m.SMBIOSMemoryType)) { $tipos[[int]$m.SMBIOSMemoryType] } else { '' }
+        L $m.DeviceLocator ('{0} {1}  {2} MHz  marca {3}  modelo {4}  série {5}' -f (GB $m.Capacity), $tipo, $m.Speed, ("$($m.Manufacturer)").Trim(), ("$($m.PartNumber)").Trim(), ("$($m.SerialNumber)").Trim())
+    }
+    Head 'Processos que mais usam memória'
+    Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 15 |
+        Format-Table @{ n = 'Processo'; e = { $_.ProcessName } }, Id, @{ n = 'Memória (MB)'; e = { [Math]::Round($_.WorkingSet64 / 1MB) } }, @{ n = 'Descrição'; e = { $_.Description } } -AutoSize
+}
+T 'sistema' 'Detalhes dos discos' 'Modelo, tipo (SSD/HD), saúde, temperatura, desgaste, horas ligado e espaço de cada unidade.' '' {
+    foreach ($dk in @(Get-PhysicalDisk)) {
+        Head $dk.FriendlyName
+        L 'Modelo' $dk.Model
+        L 'Tipo / conexão' "$($dk.MediaType) / $($dk.BusType)"
+        L 'Tamanho' (GB $dk.Size)
+        L 'Saúde' $dk.HealthStatus
+        L 'Firmware' $dk.FirmwareVersion
+        L 'Número de série' ("$($dk.SerialNumber)").Trim()
+        $rel = $dk | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+        if ($rel) {
+            L 'Temperatura' $(if ($rel.Temperature) { "$($rel.Temperature) °C" } else { '-' })
+            L 'Desgaste (SSD)' $(if ($null -ne $rel.Wear) { "$($rel.Wear)%" } else { '-' })
+            L 'Horas ligado' $(if ($rel.PowerOnHours) { '{0:N0} h (cerca de {1:N0} dias)' -f $rel.PowerOnHours, ($rel.PowerOnHours / 24) } else { '-' })
+            L 'Erros leitura / escrita' "$($rel.ReadErrorsTotal) / $($rel.WriteErrorsTotal)"
+        } else { L 'Temperatura e desgaste' 'disponível no Modo Técnico' }
+    }
+    Head 'Unidades'
+    Get-Volume | Where-Object DriveLetter | Sort-Object DriveLetter |
+        Format-Table DriveLetter, FileSystemLabel, FileSystem, HealthStatus, @{ n = 'Livre'; e = { GB $_.SizeRemaining } }, @{ n = 'Total'; e = { GB $_.Size } }, @{ n = 'Uso'; e = { if ($_.Size) { '{0:N0}%' -f (100 - 100 * $_.SizeRemaining / $_.Size) } } } -AutoSize
+}
+T 'sistema' 'Detalhes da rede e provedor' 'Placa de rede (modelo, driver, velocidade), IP, Wi-Fi (sinal e canal) e provedor de internet.' '' {
+    foreach ($ad in @(Get-NetAdapter | Where-Object Status -eq 'Up')) {
+        Head $ad.Name
+        L 'Modelo' $ad.InterfaceDescription
+        L 'Driver' ('{0}  versão {1}  de {2}' -f $ad.DriverProvider, $ad.DriverVersion, $ad.DriverDate)
+        L 'Velocidade' $ad.LinkSpeed
+        L 'MAC' $ad.MacAddress
+        $ipc = Get-NetIPConfiguration -InterfaceIndex $ad.ifIndex -ErrorAction SilentlyContinue
+        if ($ipc) {
+            L 'IPv4' (($ipc.IPv4Address | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength)" }) -join ', ')
+            L 'Gateway' (($ipc.IPv4DefaultGateway | ForEach-Object NextHop) -join ', ')
+            L 'DNS' (($ipc.DNSServer | Where-Object AddressFamily -eq 2 | ForEach-Object { $_.ServerAddresses }) -join ', ')
+        }
+    }
+    $w = @(netsh.exe wlan show interfaces 2>$null)
+    if ($w -match 'SSID') {
+        Head 'Wi-Fi'
+        $w | Where-Object { $_ -match '^\s+(SSID|Sinal|Signal|Canal|Channel|Tipo de r|Radio type|Taxa|Rate|Autentica|Authentication|Banda|Band)' } | ForEach-Object { $_.Trim() }
+    }
+    Head 'Provedor de internet'
+    Get-IspInfo
+}
+T 'sistema' 'Tempo ligado e desligamentos' 'Último boot, inicialização rápida e histórico de quando o PC ligou, desligou, suspendeu e voltou.' '' {
+    $os = Get-CimInstance Win32_OperatingSystem
+    Head 'Agora'
+    L 'Ligado desde' ('{0:dd/MM/yyyy HH:mm}' -f $os.LastBootUpTime)
+    L 'Ligado há' (Format-Span ((Get-Date) - $os.LastBootUpTime))
+    $hb = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -ErrorAction SilentlyContinue).HiberbootEnabled
+    if ($hb -eq 1) {
+        '[AVISO] Inicialização rápida ATIVADA: ao "Desligar", o Windows hiberna e o contador "ligado há" NÃO zera.'
+        '        Só "Reiniciar" zera o contador e limpa a memória. Por isso o tempo pode parecer alto.'
+    } else { L 'Inicialização rápida' 'desativada (desligar zera o contador)' }
+    Head 'Histórico dos últimos 14 dias'
+    $ev = @()
+    try { $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1, 41, 42, 1074, 6005, 6006, 6008, 27; StartTime = (Get-Date).AddDays(-14) } -MaxEvents 400 -ErrorAction Stop) } catch { }
+    $linhas = 0
+    foreach ($ev1 in $ev) {
+        $txt = $null
+        switch ($ev1.Id) {
+            6005 { $txt = '        Ligou (Windows iniciado)' }
+            6006 { $txt = '        Desligou normalmente' }
+            6008 { $txt = '[FALHA] Desligamento inesperado (sem desligar pelo Windows)' }
+            41 { if ($ev1.ProviderName -eq 'Microsoft-Windows-Kernel-Power') { $txt = '[FALHA] Reiniciou/desligou sem aviso (Kernel-Power 41)' } }
+            42 { if ($ev1.ProviderName -eq 'Microsoft-Windows-Kernel-Power') { $txt = '        Entrou em suspensão/hibernação' } }
+            1 { if ($ev1.ProviderName -eq 'Microsoft-Windows-Power-Troubleshooter') { $txt = '        Voltou da suspensão' } }
+            27 { if ($ev1.ProviderName -eq 'Microsoft-Windows-Kernel-Boot') { $txt = '        Inicialização (tipo de boot registrado)' } }
+            1074 { $pp = $ev1.Properties; $proc = ''; try { $proc = Split-Path ([string]$pp[0].Value) -Leaf } catch { }; $txt = '        {0} solicitado por {1} ({2})' -f ([string]$pp[4].Value), $proc, ([string]$pp[6].Value) }
+        }
+        if ($txt) { '{0:dd/MM/yyyy HH:mm}  {1}' -f $ev1.TimeCreated, $txt; $linhas++; if ($linhas -ge 60) { break } }
+    }
+    if (-not $linhas) { 'Nenhum evento encontrado no período.' }
+}
+T 'manut' 'Teste de memória RAM' 'Agenda o Diagnóstico de Memória do Windows (o PC reinicia e testa a RAM). Use quando houver tela azul.' 'U' { Start-Process mdsched.exe }
+
+# ---- Impressoras (novas)
+T 'impressoras' 'Diagnóstico de impressão' 'Spooler, status de cada impressora, fila com erro e se a impressora de rede responde. Diz o que fazer.' '' {
+    $sp = Get-Service Spooler
+    Head 'Serviço de impressão (spooler)'
+    (Mark ($sp.Status -eq 'Running')) + " Spooler: $($sp.Status) (início: $($sp.StartType))"
+    $portas = @{}; Get-PrinterPort -ErrorAction SilentlyContinue | ForEach-Object { $portas[$_.Name] = $_ }
+    $comErro = 0; $offline = 0
+    Head 'Impressoras'
+    foreach ($pr in @(Get-Printer -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        $jobs = @(Get-PrintJob -PrinterName $pr.Name -ErrorAction SilentlyContinue)
+        $jerr = @($jobs | Where-Object { "$($_.JobStatus)" -match 'Error|Erro|Blocked|Offline' }).Count
+        $comErro += $jerr
+        $st = "$($pr.PrinterStatus)"
+        $ok = ($st -eq 'Normal' -and -not $jerr)
+        $info = "status: $st, fila: $($jobs.Count) doc(s)"
+        if ($jerr) { $info += ", $jerr com erro" }
+        $po = $portas[$pr.PortName]
+        if ($po -and $po.PrinterHostAddress) {
+            $porta = if ($po.PortNumber) { [int]$po.PortNumber } else { 9100 }
+            $t = Test-Tcp $po.PrinterHostAddress $porta 2000
+            if (-not $t.Ok) { $ok = $false; $offline++ }
+            $info += ", rede $($po.PrinterHostAddress): " + $(if ($t.Ok) { "responde ($($t.Ms) ms)" } else { 'NÃO responde' })
+        }
+        '{0} {1,-34} {2}' -f (Mark $ok), $pr.Name, $info
+    }
+    Head 'O que fazer'
+    if ($sp.Status -ne 'Running') { '[AVISO] Spooler parado: use "Reiniciar spooler".' }
+    if ($comErro) { '[AVISO] Há documentos travados: use "Destravar fila de impressão".' }
+    if ($offline) { '[AVISO] Impressora de rede sem resposta: confira se está ligada, o cabo/Wi-Fi e se o IP mudou (veja no painel da impressora).' }
+    if ($sp.Status -eq 'Running' -and -not $comErro -and -not $offline) { '[OK] Nenhum problema encontrado. Se ainda não imprime, use "Imprimir página de teste" e confira o driver.' }
+}
+T 'impressoras' 'Adicionar impressora de rede (IP)' 'Instala uma impressora pelo IP usando um driver já instalado no PC.' 'AC' {
+    $ip = $In.Ip
+    $porta = "IP_$ip"
+    $t = Test-Tcp $ip 9100 2500
+    (Mark $t.Ok) + " Impressora $ip na porta 9100: " + $(if ($t.Ok) { "responde ($($t.Ms) ms)" } else { $t.Msg })
+    if (-not (Get-PrinterPort -Name $porta -ErrorAction SilentlyContinue)) { Add-PrinterPort -Name $porta -PrinterHostAddress $ip; "Porta $porta criada." }
+    Add-Printer -Name $In.Nome -DriverName $In.Driver -PortName $porta
+    "[OK] Impressora '$($In.Nome)' instalada com o driver '$($In.Driver)'."
+    'Use "Imprimir página de teste" para confirmar.'
+} {
+    $ip = [Microsoft.VisualBasic.Interaction]::InputBox('IP ou nome da impressora (ex.: 192.168.0.50)', 'Adicionar impressora de rede', '')
+    if ($ip -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.\-]*$') { return $null }
+    $drivers = @(Get-PrinterDriver -ErrorAction SilentlyContinue | ForEach-Object { $_.Name } | Sort-Object -Unique)
+    $drv = Show-PickDialog 'Adicionar impressora de rede' 'Driver (se o modelo não aparecer, instale antes o driver do fabricante):' $drivers
+    if (-not $drv) { return $null }
+    $nome = [Microsoft.VisualBasic.Interaction]::InputBox('Nome que vai aparecer para o usuário', 'Adicionar impressora de rede', "Impressora $ip")
+    if (-not $nome) { return $null }
+    @{ Ip = $ip; Driver = $drv; Nome = ($nome -replace '[\\/,!]', '-') }
+}
+T 'impressoras' 'Definir impressora padrão' 'Escolhe a impressora padrão de quem executa o painel e desliga o "Windows gerencia a padrão".' '' {
+    Set-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows' -Name LegacyDefaultPrinterMode -Value 1 -Type DWord -ErrorAction SilentlyContinue
+    $prt = Get-CimInstance Win32_Printer | Where-Object { $_.Name -eq $In } | Select-Object -First 1
+    $r = Invoke-CimMethod -InputObject $prt -MethodName SetDefaultPrinter
+    if ($r.ReturnValue -eq 0) { "[OK] '$In' agora é a impressora padrão." } else { "[!] Não foi possível definir (código $($r.ReturnValue))." }
+} { Show-PickDialog 'Impressora padrão' 'Escolha a impressora padrão:' @(Get-Printer | Sort-Object Name | ForEach-Object { $_.Name }) }
+T 'impressoras' 'Imprimir página de teste' 'Envia a página de teste do Windows para a impressora escolhida.' '' {
+    $prt = Get-CimInstance Win32_Printer | Where-Object { $_.Name -eq $In } | Select-Object -First 1
+    $r = Invoke-CimMethod -InputObject $prt -MethodName PrintTestPage
+    if ($r.ReturnValue -eq 0) { "[OK] Página de teste enviada para '$In'." } else { "[!] Falhou (código $($r.ReturnValue)). Rode o 'Diagnóstico de impressão'." }
+} { Show-PickDialog 'Página de teste' 'Imprimir página de teste em:' @(Get-Printer | Sort-Object Name | ForEach-Object { $_.Name }) }
+T 'impressoras' 'Remover impressora' 'Remove a impressora escolhida deste computador.' 'AC' {
+    Remove-Printer -Name $In
+    "[OK] Impressora '$In' removida."
+} { Show-PickDialog 'Remover impressora' 'Remover qual impressora?' @(Get-Printer | Sort-Object Name | ForEach-Object { $_.Name }) }
+T 'impressoras' 'Limpar drivers de impressão sem uso' 'Remove drivers de impressora de outros fabricantes que nenhuma impressora usa.' 'AC' {
+    $usados = @(Get-Printer | ForEach-Object { $_.DriverName })
+    $sobras = @(Get-PrinterDriver | Where-Object { $usados -notcontains $_.Name -and $_.Manufacturer -notmatch '^Microsoft' -and $_.Name -notmatch '^Microsoft' })
+    if (-not $sobras.Count) { '[OK] Nenhum driver sem uso.'; return }
+    foreach ($d in $sobras) {
+        try { Remove-PrinterDriver -Name $d.Name -ErrorAction Stop; "[OK] Removido: $($d.Name)" } catch { "[AVISO] Mantido (em uso pelo sistema): $($d.Name)" }
+    }
+}
+
+# ---- Drivers (novos)
+T 'seguranca' 'Dispositivos e drivers (lista completa)' 'Todos os dispositivos com fabricante, versão e data do driver. Erros aparecem primeiro.' 'U' { Show-DeviceList }
+T 'seguranca' 'Drivers antigos (mais de 3 anos)' 'Drivers de outros fabricantes com mais de 3 anos: candidatos a atualizar.' '' {
+    $lim = (Get-Date).AddYears(-3)
+    $x = @(Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -and $_.DriverProviderName -ne 'Microsoft' -and $_.DriverDate -and $_.DriverDate -lt $lim } | Sort-Object DriverDate)
+    if ($x.Count) {
+        $x | Format-Table DeviceClass, DeviceName, DriverProviderName, DriverVersion, @{ n = 'Data'; e = { $_.DriverDate.ToString('dd/MM/yyyy') } } -AutoSize
+        ''
+        "[AVISO] $($x.Count) driver(s) antigo(s). Use 'Procurar drivers no Windows Update' ou o site do fabricante do PC."
+    } else { '[OK] Nenhum driver de outros fabricantes com mais de 3 anos.' }
+}
+T 'seguranca' 'Procurar drivers no Windows Update' 'Lista drivers novos que o Windows Update tem para este PC (pode levar alguns minutos).' '' {
+    'Consultando o Windows Update...'
+    $ses = New-Object -ComObject Microsoft.Update.Session
+    $res = $ses.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Driver'")
+    if ($res.Updates.Count -eq 0) { '[OK] Nenhum driver novo no Windows Update.'; return }
+    foreach ($u in $res.Updates) { '- ' + $u.Title }
+    ''
+    "[AVISO] $($res.Updates.Count) driver(s) disponível(is). Use 'Instalar drivers do Windows Update' (Modo Técnico)."
+}
+T 'seguranca' 'Instalar drivers do Windows Update' 'Baixa e instala os drivers novos do Windows Update. Pode pedir reinício.' 'AC' {
+    'Consultando o Windows Update...'
+    $ses = New-Object -ComObject Microsoft.Update.Session
+    $res = $ses.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Driver'")
+    if ($res.Updates.Count -eq 0) { '[OK] Nenhum driver novo para instalar.'; return }
+    $col = New-Object -ComObject Microsoft.Update.UpdateColl
+    foreach ($u in $res.Updates) {
+        if (-not $u.EulaAccepted) { "[AVISO] Ignorado (exige aceitar licença no Windows Update): $($u.Title)"; continue }
+        [void]$col.Add($u); '- ' + $u.Title
+    }
+    if ($col.Count -eq 0) { return }
+    Head 'Baixando'
+    $dl = $ses.CreateUpdateDownloader(); $dl.Updates = $col; [void]$dl.Download()
+    Head 'Instalando'
+    $ins = $ses.CreateUpdateInstaller(); $ins.Updates = $col; $r = $ins.Install()
+    $res2 = switch ($r.ResultCode) { 2 { '[OK] Instalado com sucesso.' } 3 { '[AVISO] Instalado com alguns erros.' } 4 { '[FALHA] A instalação falhou.' } default { "Resultado: $($r.ResultCode)" } }
+    $res2
+    if ($r.RebootRequired) { '>>> Reinicie o computador para concluir.' }
+}
+
+# ---- Sobre
+T 'sobre' 'Escolher modo ao abrir' 'Volta a perguntar Modo Técnico ou Modo Consulta na próxima abertura.' 'U' {
+    Remove-Item -LiteralPath $ModeFile -Force -ErrorAction SilentlyContinue
+    [void][Windows.Forms.MessageBox]::Show('Pronto. Na próxima abertura o TM TECH vai perguntar o modo.', 'TM TECH')
+}
+
+# ---- Relatórios
+T 'relatorios' 'Histórico de ações deste PC' 'Últimas 200 ações registradas pelo TM TECH nesta máquina.' '' {
+    $f = Join-Path $D 'historico.log'
+    if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f -Tail 200 -Encoding UTF8 } else { 'Nenhuma ação registrada ainda.' }
+}
+T 'relatorios' 'Gerar relatório completo do PC' 'Ficha, discos, rede, segurança e erros recentes num arquivo TXT.' '' {
+    $arq = Join-Path $D ('Relatorios\' + $env:COMPUTERNAME + '-' + (Get-Date -Format 'yyyyMMdd-HHmm') + '.txt')
+    $txt = & {
+        'TM TECH - Relatório de suporte - ' + (Get-Date -Format 'dd/MM/yyyy HH:mm')
+        Get-Ficha
+        Head 'Discos (saúde)'
+        Get-PhysicalDisk | Format-Table FriendlyName, MediaType, HealthStatus, OperationalStatus -AutoSize | Out-String -Width 200
+        Head 'Segurança'
+        try { Get-MpComputerStatus | Format-List AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureLastUpdated | Out-String } catch { 'Defender indisponível.' }
+        Get-NetFirewallProfile | Format-Table Name, Enabled -AutoSize | Out-String
+        Head 'Dispositivos com erro'
+        $x = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object Status -ne 'OK'
+        if ($x) { $x | Format-Table Status, Class, FriendlyName -AutoSize | Out-String -Width 200 } else { 'Nenhum.' }
+        Head 'Erros críticos (2 dias)'
+        Get-WinEvent -FilterHashtable @{ LogName = 'System'; Level = 1, 2; StartTime = (Get-Date).AddDays(-2) } -MaxEvents 15 -ErrorAction SilentlyContinue |
+            Format-Table TimeCreated, Id, ProviderName -AutoSize | Out-String -Width 200
+    }
+    [IO.File]::WriteAllLines($arq, [string[]]($txt | Out-String -Stream), [Text.Encoding]::UTF8)
+    $txt
+    ''; "Relatório salvo em: $arq"
+    Start-Process notepad.exe -ArgumentList ('"{0}"' -f $arq)
+}
+T 'relatorios' 'Salvar resultado da tela' 'Salva o texto do console atual em TXT.' 'U' { Save-Output }
+T 'relatorios' 'Copiar resultado da tela' 'Copia o texto do console para colar no chamado ou WhatsApp.' 'U' { Copy-Output }
+T 'relatorios' 'Capturar tela do painel' 'Salva uma imagem PNG do painel na pasta de relatórios.' 'U' { Save-Screenshot }
+T 'relatorios' 'Abrir pasta de relatórios' 'Relatórios, backups de drivers e histórico.' 'U' { Start-Process explorer.exe $DataDir }
+
+# ---- Sobre
+T 'sobre' 'Sobre o TM TECH' 'Versão, contato e informações desta máquina.' 'U' { Show-About }
+T 'sobre' 'Manual em PDF' 'Abre o manual do TM TECH.' 'U' { Open-AppFile 'Manual.pdf' }
+T 'sobre' 'Vídeo tutorial' 'Abre o vídeo tutorial.' 'U' { Open-AppFile 'Tutorial.mp4' }
+T 'sobre' 'Instagram @tuliomoura7' 'Abre o Instagram no navegador.' 'U' { Start-Process 'https://instagram.com/tuliomoura7' }
+T 'sobre' 'WhatsApp (37) 99145-0502' 'Fale com o suporte pelo WhatsApp.' 'U' { Start-Process 'https://wa.me/5537991450502' }
+
+# ------------------------------------------------------------------ visual
+$Scale = 1.0
+try { $gtmp = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $Scale = $gtmp.DpiX / 96; $gtmp.Dispose() } catch { }
+function px([double]$v) { [int][Math]::Round($v * $Scale) }
+
+$C = @{
+    Back      = [Drawing.Color]::FromArgb(7, 13, 28)
+    Side      = [Drawing.Color]::FromArgb(10, 19, 38)
+    Card      = [Drawing.Color]::FromArgb(14, 30, 58)
+    CardHover = [Drawing.Color]::FromArgb(20, 45, 86)
+    Border    = [Drawing.Color]::FromArgb(30, 64, 115)
+    Accent    = [Drawing.Color]::FromArgb(37, 99, 235)
+    Cyan      = [Drawing.Color]::FromArgb(56, 189, 248)
+    White     = [Drawing.Color]::FromArgb(241, 245, 249)
+    Muted     = [Drawing.Color]::FromArgb(148, 163, 184)
+    Green     = [Drawing.Color]::FromArgb(34, 197, 94)
+    Amber     = [Drawing.Color]::FromArgb(245, 158, 11)
+    Red       = [Drawing.Color]::FromArgb(239, 68, 68)
+    Console   = [Drawing.Color]::FromArgb(5, 10, 22)
+}
+$Icons = 'Segoe MDL2 Assets'
+$F = @{
+    Logo      = New-Object Drawing.Font('Segoe UI', 17, [Drawing.FontStyle]::Bold)
+    LogoSub   = New-Object Drawing.Font('Segoe UI', 7.5, [Drawing.FontStyle]::Bold)
+    LogoIcon  = New-Object Drawing.Font($Icons, 22)
+    Nav       = New-Object Drawing.Font('Segoe UI', 10)
+    NavIcon   = New-Object Drawing.Font($Icons, 12)
+    Title     = New-Object Drawing.Font('Segoe UI', 17, [Drawing.FontStyle]::Bold)
+    Sub       = New-Object Drawing.Font('Segoe UI', 9.5)
+    TileIcon  = New-Object Drawing.Font($Icons, 24)
+    TileText  = New-Object Drawing.Font('Segoe UI', 10, [Drawing.FontStyle]::Bold)
+    ToolIcon  = New-Object Drawing.Font($Icons, 15)
+    ToolName  = New-Object Drawing.Font('Segoe UI', 9.75, [Drawing.FontStyle]::Bold)
+    ToolDesc  = New-Object Drawing.Font('Segoe UI', 8.5)
+    Badge     = New-Object Drawing.Font('Segoe UI', 7, [Drawing.FontStyle]::Bold)
+    MetricLbl = New-Object Drawing.Font('Segoe UI', 8.5)
+    MetricVal = New-Object Drawing.Font('Segoe UI', 14, [Drawing.FontStyle]::Bold)
+    Mono      = New-Object Drawing.Font('Consolas', 10)
+    Btn       = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
+    Label     = New-Object Drawing.Font('Segoe UI', 10)
+    Score     = New-Object Drawing.Font('Segoe UI', 24, [Drawing.FontStyle]::Bold)
+    RowIcon   = New-Object Drawing.Font($Icons, 10)
+}
+$TF_L    = [Windows.Forms.TextFormatFlags]'Left, VerticalCenter, EndEllipsis, NoPrefix, SingleLine'
+$TF_R    = [Windows.Forms.TextFormatFlags]'Right, VerticalCenter, EndEllipsis, NoPrefix, SingleLine'
+$TF_C    = [Windows.Forms.TextFormatFlags]'HorizontalCenter, VerticalCenter, NoPrefix, SingleLine'
+$TF_CW   = [Windows.Forms.TextFormatFlags]'HorizontalCenter, Top, WordBreak, NoPrefix'
+$TF_WRAP = [Windows.Forms.TextFormatFlags]'Left, Top, WordBreak, EndEllipsis, NoPrefix'
+
+function G([int]$code) { [string][char]$code }
+$Sections = @(
+    @{ Key = 'inicio';      Title = 'Início';               Glyph = (G 0xE80F); Desc = 'Saúde do PC, diagnóstico e manutenção em poucos cliques' }
+    @{ Key = 'assistente';  Title = 'Assistente de Solução'; Glyph = (G 0xE99A); Desc = 'Descreva o problema e receba o roteiro de ferramentas, pesquisa na internet e ajuda da IA.' }
+    @{ Key = 'sistema';     Title = 'Sistema e Hardware';   Glyph = (G 0xE7F8); Desc = 'Ficha do computador, peças, processos e programas.' }
+    @{ Key = 'manut';       Title = 'Manutenção';           Glyph = (G 0xE90F); Desc = 'SFC, DISM, disco e pontos de restauração. Comece verificando antes de reparar.' }
+    @{ Key = 'limpeza';     Title = 'Limpeza e Otimização'; Glyph = (G 0xE945); Desc = 'Temporários do usuário logado, inicialização e desempenho.' }
+    @{ Key = 'rede';        Title = 'Rede e Internet';      Glyph = (G 0xE701); Desc = 'Testes com diagnóstico, reset de rede, DNS, Wi-Fi e provedor.' }
+    @{ Key = 'impressoras'; Title = 'Impressoras';          Glyph = (G 0xE749); Desc = 'Destravar fila com um clique, testar impressoras de rede e spooler.' }
+    @{ Key = 'm365';        Title = 'Microsoft 365';        Glyph = (G 0xE753); Desc = 'Entra ID, Intune, Teams e Outlook.' }
+    @{ Key = 'seguranca';   Title = 'Segurança e Drivers';  Glyph = (G 0xEA18); Desc = 'Defender, firewall, atualizações e drivers.' }
+    @{ Key = 'servidores';  Title = 'Servidores e ERP';     Glyph = (G 0xE968); Desc = 'Teste de conexão SQL/ERP, lista de servidores, serviços e unidades de rede.' }
+    @{ Key = 'licenca';     Title = 'Licenciamento';        Glyph = (G 0xE8D7); Desc = 'Ativação do Windows e Office. Use somente licenças válidas e KMS autorizado.' }
+    @{ Key = 'relatorios';  Title = 'Relatórios';           Glyph = (G 0xE9F9); Desc = 'Histórico por máquina, relatório completo, salvar e copiar resultados.' }
+    @{ Key = 'sobre';       Title = 'Sobre';                Glyph = (G 0xE946); Desc = "TM TECH $AppVersion Premium - Túlio Moura" }
+)
+$SecByKey = @{}; foreach ($s in $Sections) { $SecByKey[$s.Key] = $s }
+
+$HomeTiles = @(
+    @{ Title = "Verificação`nGeral do PC";         Glyph = (G 0xE9D9); Go = 'sistema';     Run = 'Verificação geral do PC' }
+    @{ Title = "Otimização`nRápida";               Glyph = (G 0xE945); Go = 'limpeza';     Run = 'Otimização rápida (1 clique)' }
+    @{ Title = "Exame Completo`n(PDF)";            Glyph = (G 0xE9F9); Go = 'sistema';     Run = 'Exame completo do PC (PDF)' }
+    @{ Title = "Manutenção`ndo Windows";           Glyph = (G 0xE90F); Go = 'manut' }
+    @{ Title = "Rede e`nConectividade";            Glyph = (G 0xE701); Go = 'rede' }
+    @{ Title = "Impressoras`ne Filas";             Glyph = (G 0xE749); Go = 'impressoras' }
+    @{ Title = "Destravar`nImpressão";             Glyph = (G 0xE7BA); Go = 'impressoras'; Run = 'Destravar fila de impressão' }
+    @{ Title = "Testar Conexão`n(SQL / ERP)";      Glyph = (G 0xE968); Dialog = $true }
+    @{ Title = "Segurança`ne Drivers";             Glyph = (G 0xEA18); Go = 'seguranca' }
+    @{ Title = "Gerenciador de`nProcessos";         Glyph = (G 0xE9F5); Go = 'sistema';     Run = 'Gerenciador de processos' }
+    @{ Title = "Ativação`nWindows e Office";       Glyph = (G 0xE8D7); Go = 'licenca' }
+    @{ Title = "Assistente`nde Solução";           Glyph = (G 0xE99A); Go = 'assistente' }
+)
+
+function New-RoundPath([Drawing.Rectangle]$r, [int]$rad) {
+    $gp = New-Object Drawing.Drawing2D.GraphicsPath
+    $dd = [Math]::Max(2, $rad * 2)
+    $gp.AddArc([single]$r.X, [single]$r.Y, [single]$dd, [single]$dd, [single]180, [single]90)
+    $gp.AddArc([single]($r.Right - $dd), [single]$r.Y, [single]$dd, [single]$dd, [single]270, [single]90)
+    $gp.AddArc([single]($r.Right - $dd), [single]($r.Bottom - $dd), [single]$dd, [single]$dd, [single]0, [single]90)
+    $gp.AddArc([single]$r.X, [single]($r.Bottom - $dd), [single]$dd, [single]$dd, [single]90, [single]90)
+    $gp.CloseFigure()
+    , $gp
+}
+function Draw-Box($g, [Drawing.Rectangle]$r, $fill, $border, [int]$rad) {
+    $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $gp = New-RoundPath $r $rad
+    $br = New-Object Drawing.SolidBrush($fill); $g.FillPath($br, $gp); $br.Dispose()
+    if ($border) { $pen = New-Object Drawing.Pen($border, [single]1); $g.DrawPath($pen, $gp); $pen.Dispose() }
+    $gp.Dispose()
+}
+function Draw-Text($g, $text, $font, [Drawing.Rectangle]$r, $color, $flags) {
+    [Windows.Forms.TextRenderer]::DrawText($g, [string]$text, $font, $r, $color, $flags)
+}
+function Rect([int]$x, [int]$y, [int]$w, [int]$h) { [Drawing.Rectangle]::new($x, $y, [Math]::Max(1, $w), [Math]::Max(1, $h)) }
+function Set-DoubleBuffer($ctl) {
+    try { $ctl.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'NonPublic, Instance').SetValue($ctl, $true, $null) } catch { }
+}
+function New-Card([int]$w, [int]$h, $tag, [scriptblock]$paint, [scriptblock]$click) {
+    $pn = New-Object Windows.Forms.Panel
+    $pn.Size = [Drawing.Size]::new($w, $h)
+    $pn.Margin = [Windows.Forms.Padding]::new((px 6))
+    $pn.Cursor = [Windows.Forms.Cursors]::Hand
+    $pn.BackColor = $C.Back
+    $tag.Hover = $false
+    $pn.Tag = $tag
+    Set-DoubleBuffer $pn
+    $pn.Add_Paint($paint)
+    $pn.Add_MouseEnter({ param($s, $e) $s.Tag.Hover = $true; $s.Invalidate() })
+    $pn.Add_MouseLeave({ param($s, $e) $s.Tag.Hover = $false; $s.Invalidate() })
+    $pn.Add_Click($click)
+    $pn
+}
+function New-FlatButton([string]$text, $back, [scriptblock]$click) {
+    $b = New-Object Windows.Forms.Button
+    $b.Text = $text
+    $b.FlatStyle = 'Flat'
+    $b.FlatAppearance.BorderSize = 0
+    $b.BackColor = $back
+    $b.ForeColor = $C.White
+    $b.Font = $F.Btn
+    $b.AutoSize = $true
+    $b.Padding = [Windows.Forms.Padding]::new((px 8), (px 2), (px 8), (px 2))
+    $b.Margin = [Windows.Forms.Padding]::new((px 4), (px 5), (px 0), (px 5))
+    $b.Cursor = [Windows.Forms.Cursors]::Hand
+    $b.Add_Click($click)
+    $b
+}
+
+# ------------------------------------------------------------------ escolha do modo ao abrir
+$ModeFile = Join-Path $env:LOCALAPPDATA 'TM-Tech\modo.txt'
+function Show-ModeChooser {
+    $Script:ModeChoice = $null
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = $MainTitle
+    $dlg.FormBorderStyle = 'FixedSingle'
+    $dlg.MaximizeBox = $false
+    $dlg.StartPosition = 'CenterScreen'
+    $dlg.ClientSize = [Drawing.Size]::new((px 620), (px 340))
+    $dlg.BackColor = $C.Side
+    $dlg.ForeColor = $C.White
+    try { $dlg.Icon = New-Object Drawing.Icon((Join-Path $AppDir 'TM-Tech.ico')) } catch { }
+    $topo = New-Object Windows.Forms.Panel
+    $topo.Dock = 'Top'
+    $topo.Height = px 96
+    Set-DoubleBuffer $topo
+    $topo.Add_Paint({
+        param($s, $e)
+        $g = $e.Graphics
+        $g.Clear($C.Side)
+        Draw-Text $g (G 0xE7F4) $F.LogoIcon (Rect (px 24) (px 18) (px 44) (px 44)) $C.Cyan $TF_C
+        Draw-Text $g "TM TECH $AppVersion  PREMIUM" $F.Title (Rect (px 78) (px 14) (px 500) (px 36)) $C.White $TF_L
+        Draw-Text $g 'Como você quer abrir a Central de Suporte?' $F.Sub (Rect (px 80) (px 52) (px 500) (px 24)) $C.Muted $TF_L
+    })
+    $dlg.Controls.Add($topo)
+    $cardPaint = {
+        param($s, $e)
+        $g = $e.Graphics; $t = $s.Tag
+        $g.Clear($C.Side)
+        $fill = if ($t.Hover) { $C.CardHover } else { $C.Card }
+        $bd = if ($t.Hover) { $t.Color } else { $C.Border }
+        Draw-Box $g (Rect 1 1 ($s.Width - 3) ($s.Height - 3)) $fill $bd (px 12)
+        Draw-Text $g $t.Glyph $F.TileIcon (Rect (px 14) (px 14) (px 44) (px 44)) $t.Color $TF_C
+        Draw-Text $g $t.Title $F.TileText (Rect (px 64) (px 16) ($s.Width - (px 74)) (px 22)) $C.White $TF_L
+        Draw-Text $g $t.Sub $F.ToolDesc (Rect (px 64) (px 38) ($s.Width - (px 74)) (px 18)) $t.Color $TF_L
+        Draw-Text $g $t.Desc $F.ToolDesc (Rect (px 16) (px 68) ($s.Width - (px 30)) ($s.Height - (px 74))) $C.Muted $TF_WRAP
+    }
+    $cardClick = { param($s, $e) $Script:ModeChoice = $s.Tag.Mode; $s.FindForm().Close() }
+    $c1 = New-Card (px 270) (px 160) @{ Mode = 'admin'; Title = 'Modo Técnico'; Sub = 'Administrador - recomendado'; Glyph = (G 0xE7EF); Color = $C.Amber; Desc = 'Todas as ferramentas: reparos, SFC, DISM, impressoras, rede e drivers. O Windows vai pedir permissão.' } $cardPaint $cardClick
+    $c1.Location = [Drawing.Point]::new((px 28), (px 104))
+    $c2 = New-Card (px 270) (px 160) @{ Mode = 'normal'; Title = 'Modo Consulta'; Sub = 'Usuário comum'; Glyph = (G 0xE77B); Color = $C.Cyan; Desc = 'Diagnósticos e consultas sem alterar o sistema. Dá para mudar para o modo técnico depois.' } $cardPaint $cardClick
+    $c2.Location = [Drawing.Point]::new((px 322), (px 104))
+    $chk = New-Object Windows.Forms.CheckBox
+    $chk.Text = 'Lembrar minha escolha (para perguntar de novo: Sobre > Escolher modo ao abrir)'
+    $chk.ForeColor = $C.Muted
+    $chk.Font = $F.ToolDesc
+    $chk.AutoSize = $true
+    $chk.Location = [Drawing.Point]::new((px 30), (px 290))
+    $dlg.Controls.AddRange(@($c1, $c2, $chk))
+    [void]$dlg.ShowDialog()
+    $lembrar = $chk.Checked
+    $dlg.Dispose()
+    if ($Script:ModeChoice -and $lembrar) {
+        try { New-Item -ItemType Directory -Force -Path (Split-Path $ModeFile) | Out-Null; [IO.File]::WriteAllText($ModeFile, $Script:ModeChoice) } catch { }
+    }
+    $Script:ModeChoice
+}
+if (-not $IsAdmin -and -not $Normal) {
+    $modo = $null
+    try { if (Test-Path -LiteralPath $ModeFile) { $modo = ([IO.File]::ReadAllText($ModeFile)).Trim() } } catch { }
+    if ($modo -ne 'admin' -and $modo -ne 'normal') { $modo = Show-ModeChooser }
+    if (-not $modo) { Exit-AppMutex; return }
+    if ($modo -eq 'admin') {
+        $ok = $false
+        Exit-AppMutex
+        try { Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList $LaunchArgs; $ok = $true } catch { }
+        if ($ok) { return }
+        # permissão negada: continua no modo consulta
+        $AppMutex = New-Object System.Threading.Mutex($false, 'Local\TMTech-CentralSuporte')
+        try { [void]$AppMutex.WaitOne(0) } catch { }
+        [void][Windows.Forms.MessageBox]::Show('A permissão de administrador foi cancelada. O TM TECH vai abrir no Modo Consulta.', 'TM TECH', 'OK', 'Information')
+    }
+}
+
+# ------------------------------------------------------------------ janela principal
+$form = New-Object Windows.Forms.Form
+$form.Text = $MainTitle
+$form.BackColor = $C.Back
+$form.ForeColor = $C.White
+$form.StartPosition = 'CenterScreen'
+$form.Size = [Drawing.Size]::new((px 1280), (px 800))
+$form.MinimumSize = [Drawing.Size]::new((px 1000), (px 640))
+$form.WindowState = 'Maximized'
+$form.KeyPreview = $true
+try { $form.Icon = New-Object Drawing.Icon((Join-Path $AppDir 'TM-Tech.ico')) } catch { }
+
+# ---- área principal (adicionada antes da lateral para o Dock funcionar)
+$main = New-Object Windows.Forms.Panel
+$main.Dock = 'Fill'
+$main.Padding = [Windows.Forms.Padding]::new((px 20), (px 14), (px 20), (px 14))
+$form.Controls.Add($main)
+
+# ---- barra lateral
+$side = New-Object Windows.Forms.Panel
+$side.Dock = 'Left'
+$side.Width = px 236
+$side.BackColor = $C.Side
+$form.Controls.Add($side)
+
+$nav = New-Object Windows.Forms.FlowLayoutPanel
+$nav.Dock = 'Fill'
+$nav.FlowDirection = 'TopDown'
+$nav.WrapContents = $false
+$nav.AutoScroll = $true
+$nav.BackColor = $C.Side
+$nav.Padding = [Windows.Forms.Padding]::new(0, (px 2), 0, 0)
+$side.Controls.Add($nav)
+
+$footer = New-Object Windows.Forms.Panel
+$footer.Dock = 'Bottom'
+$footer.Height = px 56
+$footer.BackColor = $C.Side
+Set-DoubleBuffer $footer
+$footer.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $pen = New-Object Drawing.Pen($C.Border); $g.DrawLine($pen, (px 16), 0, $s.Width - (px 16), 0); $pen.Dispose()
+    Draw-Text $g 'Túlio Moura  |  TI e Infraestrutura' $F.ToolName (Rect (px 18) (px 8) ($s.Width - (px 20)) (px 20)) $C.White $TF_L
+    Draw-Text $g '@tuliomoura7  •  (37) 99145-0502' $F.ToolDesc (Rect (px 18) (px 30) ($s.Width - (px 20)) (px 18)) $C.Cyan $TF_L
+})
+$side.Controls.Add($footer)
+
+$logo = New-Object Windows.Forms.Panel
+$logo.Dock = 'Top'
+$logo.Height = px 78
+$logo.BackColor = $C.Side
+Set-DoubleBuffer $logo
+$logo.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    Draw-Text $g (G 0xE7F4) $F.LogoIcon (Rect (px 12) (px 12) (px 44) (px 44)) $C.Cyan $TF_C
+    Draw-Text $g (G 0xE713) $F.NavIcon (Rect (px 12) (px 10) (px 44) (px 40)) $C.White $TF_C
+    $sz = [Windows.Forms.TextRenderer]::MeasureText($g, 'TM TECH', $F.Logo, [Drawing.Size]::new(500, 100), $TF_L)
+    Draw-Text $g 'TM TECH' $F.Logo (Rect (px 58) (px 8) ($sz.Width + (px 2)) (px 34)) $C.White $TF_L
+    Draw-Text $g $AppVersion $F.Logo (Rect ((px 58) + $sz.Width) (px 8) (px 60) (px 34)) $C.Cyan $TF_L
+    $pill = Rect (px 60) (px 44) (px 92) (px 20)
+    Draw-Box $g $pill $C.Side $C.Cyan (px 9)
+    Draw-Text $g 'P R E M I U M' $F.LogoSub $pill $C.White $TF_C
+})
+$side.Controls.Add($logo)
+
+# ---- conteúdo: cabeçalho, indicadores e página
+$content = New-Object Windows.Forms.Panel
+$content.Dock = 'Fill'
+$main.Controls.Add($content)
+
+$metricsBar = New-Object Windows.Forms.TableLayoutPanel
+$metricsBar.Dock = 'Top'
+$metricsBar.Height = px 84
+$metricsBar.ColumnCount = 5
+$metricsBar.RowCount = 1
+$metricsBar.Padding = [Windows.Forms.Padding]::new(0, (px 4), 0, (px 10))
+for ($i = 0; $i -lt 5; $i++) { [void]$metricsBar.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle([Windows.Forms.SizeType]::Percent, 20))) }
+$main.Controls.Add($metricsBar)
+
+$header = New-Object Windows.Forms.Panel
+$header.Dock = 'Top'
+$header.Height = px 78
+Set-DoubleBuffer $header
+$main.Controls.Add($header)
+
+$btnElevate = New-FlatButton '  Reabrir como administrador  ' $C.Amber { Restart-Elevated }
+$btnElevate.ForeColor = [Drawing.Color]::FromArgb(20, 20, 20)
+$btnElevate.Anchor = 'Top, Right'
+$btnElevate.Visible = -not $IsAdmin
+$header.Controls.Add($btnElevate)
+$header.Add_Resize({ param($s, $e) $btnElevate.Location = [Drawing.Point]::new($s.Width - $btnElevate.Width - (px 2), (px 44)) })
+
+$header.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $circle = Rect 0 (px 8) (px 54) (px 54)
+    $g.SmoothingMode = 'AntiAlias'
+    $br = New-Object Drawing.SolidBrush($C.Card); $g.FillEllipse($br, $circle); $br.Dispose()
+    $pen = New-Object Drawing.Pen($C.Cyan, [single](px 2)); $g.DrawEllipse($pen, $circle); $pen.Dispose()
+    $sec = $SecByKey[$Script:CurrentSection]
+    Draw-Text $g $sec.Glyph $F.TileIcon $circle $C.Cyan $TF_C
+    $title = if ($Script:CurrentSection -eq 'inicio') { 'Central de Suporte TI' } else { $sec.Title }
+    Draw-Text $g $title $F.Title (Rect (px 68) (px 6) ($s.Width - (px 520)) (px 36)) $C.White $TF_L
+    Draw-Text $g $sec.Desc $F.Sub (Rect (px 70) (px 42) ($s.Width - (px 520)) (px 24)) $C.Muted $TF_L
+    $info1 = "PC: $env:COMPUTERNAME   •   Usuário logado: $($Ctx.User)"
+    $mode = if ($IsAdmin) { 'Modo Técnico (administrador)' } else { 'Modo Consulta (usuário comum)' }
+    $info2 = "$OsName   •   $mode"
+    Draw-Text $g $info1 $F.Sub (Rect ($s.Width - (px 460)) (px 6) (px 458) (px 20)) $C.White $TF_R
+    if ($IsAdmin) { Draw-Text $g $info2 $F.ToolDesc (Rect ($s.Width - (px 560)) (px 28) (px 558) (px 18)) $C.Green $TF_R }
+    else { Draw-Text $g $info2 $F.ToolDesc (Rect ($s.Width - (px 560)) (px 26) (px 558) (px 18)) $C.Muted $TF_R }
+})
+
+# ---- indicadores (CPU, RAM, disco, rede, ligado há) - coletados em segundo plano
+$Metrics = @{}
+foreach ($m in @(
+        @{ Key = 'cpu'; Label = 'Processador'; Glyph = (G 0xE9D9); Task = 'Detalhes do processador' },
+        @{ Key = 'ram'; Label = 'Memória RAM'; Glyph = (G 0xE950); Task = 'Detalhes da memória RAM' },
+        @{ Key = 'disk'; Label = "Disco $env:SystemDrive"; Glyph = (G 0xEDA2); Task = 'Detalhes dos discos' },
+        @{ Key = 'net'; Label = 'Rede'; Glyph = (G 0xE701); Task = 'Detalhes da rede e provedor' },
+        @{ Key = 'up'; Label = 'Ligado há'; Glyph = (G 0xE823); Task = 'Tempo ligado e desligamentos' })) {
+    $pn = New-Object Windows.Forms.Panel
+    $pn.Cursor = [Windows.Forms.Cursors]::Hand
+    $m.Sub = ''; $m.Hover = $false
+    $pn.Add_MouseEnter({ param($s, $e) $s.Tag.Hover = $true; $s.Invalidate() })
+    $pn.Add_MouseLeave({ param($s, $e) $s.Tag.Hover = $false; $s.Invalidate() })
+    $pn.Add_Click({ param($s, $e) Invoke-HealthFix $s.Tag.Task })
+    $pn.Dock = 'Fill'
+    $pn.Margin = [Windows.Forms.Padding]::new(0, 0, (px 10), 0)
+    $m.Value = '...'; $m.Pct = -1; $m.Hist = $null
+    if ($m.Key -eq 'cpu' -or $m.Key -eq 'ram') { $m.Hist = New-Object System.Collections.ArrayList }
+    $pn.Tag = $m
+    Set-DoubleBuffer $pn
+    $pn.Add_Paint({
+        param($s, $e)
+        $g = $e.Graphics; $t = $s.Tag
+        $g.Clear($C.Back)
+        $bd = if ($t.Hover) { $C.Cyan } else { $C.Border }
+        Draw-Box $g (Rect 0 0 ($s.Width - 1) ($s.Height - 1)) $C.Card $bd (px 10)
+        # gráfico de histórico (CPU e RAM), discreto, atrás do texto
+        $hist = $t.Hist
+        if ($null -ne $hist -and $hist.Count -ge 2) {
+            $x0 = px 50; $x1 = $s.Width - (px 12); $y0 = px 26; $y1 = $s.Height - (px 16)
+            $slots = 40; $n = $hist.Count
+            $pts = New-Object 'System.Collections.Generic.List[System.Drawing.PointF]'
+            for ($i = 0; $i -lt $n; $i++) {
+                $x = $x0 + ($x1 - $x0) * ($slots - $n + $i) / ($slots - 1)
+                $y = $y1 - ($y1 - $y0) * [Math]::Min(100, [double]$hist[$i]) / 100
+                $pts.Add([Drawing.PointF]::new([single]$x, [single]$y))
+            }
+            $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $area = New-Object 'System.Collections.Generic.List[System.Drawing.PointF]'
+            $area.AddRange($pts)
+            $area.Add([Drawing.PointF]::new($pts[$pts.Count - 1].X, [single]$y1))
+            $area.Add([Drawing.PointF]::new($pts[0].X, [single]$y1))
+            $br = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(38, $C.Cyan)); $g.FillPolygon($br, $area.ToArray()); $br.Dispose()
+            $pen = New-Object Drawing.Pen([Drawing.Color]::FromArgb(140, $C.Cyan), [single](px 1.5)); $g.DrawLines($pen, $pts.ToArray()); $pen.Dispose()
+        }
+        Draw-Text $g $t.Glyph $F.ToolIcon (Rect (px 10) 0 (px 34) ($s.Height - (px 6))) $C.Cyan $TF_C
+        $lbl = if ($t.Sub) { $t.Label + '  •  ' + $t.Sub } else { $t.Label }
+        Draw-Text $g $lbl $F.MetricLbl (Rect (px 50) (px 6) ($s.Width - (px 56)) (px 18)) $C.Muted $TF_L
+        if ($t.Hover) { Draw-Text $g 'detalhes ›' $F.Badge (Rect ($s.Width - (px 80)) (px 26) (px 70) (px 16)) $C.Cyan $TF_R }
+        Draw-Text $g $t.Value $F.MetricVal (Rect (px 50) (px 22) ($s.Width - (px 56)) (px 28)) $C.White $TF_L
+        if ($t.Pct -ge 0) {
+            $bar = Rect (px 50) ($s.Height - (px 12)) ($s.Width - (px 64)) (px 5)
+            $br = New-Object Drawing.SolidBrush($C.Border); $g.FillRectangle($br, $bar); $br.Dispose()
+            $col = if ($t.Pct -ge 90) { $C.Red } elseif ($t.Pct -ge 70) { $C.Amber } else { $C.Green }
+            $fillW = [int]($bar.Width * [Math]::Min(100, $t.Pct) / 100)
+            if ($fillW -gt 0) { $br = New-Object Drawing.SolidBrush($col); $g.FillRectangle($br, (Rect $bar.X $bar.Y $fillW $bar.Height)); $br.Dispose() }
+        }
+    })
+    $metricsBar.Controls.Add($pn)
+    $Metrics[$m.Key] = $pn
+}
+function Set-Metric([string]$key, [string]$value, [double]$pct, [string]$sub = '') {
+    $pn = $Metrics[$key]
+    $pn.Tag.Value = $value; $pn.Tag.Pct = $pct; $pn.Tag.Sub = $sub
+    if ($null -ne $pn.Tag.Hist -and $pct -ge 0) {
+        [void]$pn.Tag.Hist.Add($pct)
+        while ($pn.Tag.Hist.Count -gt 40) { $pn.Tag.Hist.RemoveAt(0) }
+    }
+    $pn.Invalidate()
+}
+# Código que roda em segundo plano (não trava a janela)
+$MetricsCode = @'
+$m = @{}
+try { $m.Cpu = [int](Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction Stop).PercentProcessorTime } catch { }
+if ($null -eq $m.Cpu) { try { $m.Cpu = [int](Get-CimInstance Win32_Processor -ErrorAction Stop | Measure-Object LoadPercentage -Average).Average } catch { } }
+try {
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+    $m.RamPct = [int][Math]::Round(100 * (1 - $os.FreePhysicalMemory / $os.TotalVisibleMemorySize))
+    $m.RamGB = $os.TotalVisibleMemorySize / 1MB
+    $m.Boot = $os.LastBootUpTime
+} catch { }
+try {
+    $dk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'" -ErrorAction Stop
+    $m.DiskPct = [int][Math]::Round(100 * (1 - $dk.FreeSpace / $dk.Size))
+    $m.DiskFree = $dk.FreeSpace / 1GB
+} catch { }
+try {
+    $cfg = Get-NetIPConfiguration -ErrorAction Stop | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1
+    if ($cfg) { $m.Net = @($cfg.IPv4Address)[0].IPAddress; $m.NetSub = $cfg.InterfaceAlias } else { $m.Net = 'Sem gateway'; $m.NetSub = 'verifique o cabo/Wi-Fi' }
+} catch {
+    $m.Net = $(if ([Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) { 'Conectada' } else { 'Sem rede' })
+}
+[pscustomobject]$m
+'@
+function Set-MetricsFromData($d) {
+    if (-not $d) { return }
+    if ($null -ne $d.Cpu) { Set-Metric 'cpu' "$($d.Cpu)%" $d.Cpu 'em uso' } else { Set-Metric 'cpu' '-' -1 }
+    if ($null -ne $d.RamPct) { Set-Metric 'ram' "$($d.RamPct)%" $d.RamPct ('{0:N0} GB' -f $d.RamGB) } else { Set-Metric 'ram' '-' -1 }
+    if ($null -ne $d.DiskPct) { Set-Metric 'disk' "$($d.DiskPct)%" $d.DiskPct ('{0:N0} GB livres' -f $d.DiskFree) } else { Set-Metric 'disk' '-' -1 }
+    if ($d.Boot) {
+        $up = (Get-Date) - $d.Boot
+        $upTxt = if ($up.Days -gt 0) { '{0}d {1}h' -f $up.Days, $up.Hours } else { '{0}h {1}min' -f $up.Hours, $up.Minutes }
+        $upPct = if ($up.TotalDays -ge 7) { 95 } elseif ($up.TotalDays -ge 3) { 75 } else { 20 }
+        Set-Metric 'up' $upTxt $upPct ('desde {0:dd/MM HH:mm}' -f $d.Boot)
+    }
+    if ($d.Net) { Set-Metric 'net' $d.Net -1 $d.NetSub }
+}
+$Script:MetricsBusy = $false
+$Script:MetricsRS = $null
+function Start-MetricsUpdate {
+    if ($Script:MetricsBusy) { return }
+    if (-not $Script:MetricsRS) {
+        try { $Script:MetricsRS = [runspacefactory]::CreateRunspace(); $Script:MetricsRS.Open() } catch { $Script:MetricsRS = $null; return }
+    }
+    $Script:MetricsBusy = $true
+    Start-BgJob $MetricsCode @{} { param($out, $st) $Script:MetricsBusy = $false; Set-MetricsFromData (@($out) | Select-Object -First 1) } $null $Script:MetricsRS
+}
+
+# ---- página inicial: painel de saúde + atalhos
+$homePage = New-Object Windows.Forms.Panel
+$homePage.Dock = 'Fill'
+$content.Controls.Add($homePage)
+
+$tilesFlow = New-Object Windows.Forms.FlowLayoutPanel
+$tilesFlow.Dock = 'Fill'
+$tilesFlow.AutoScroll = $true
+$tilesFlow.Padding = [Windows.Forms.Padding]::new(0, (px 2), 0, 0)
+$homePage.Controls.Add($tilesFlow)
+
+$tilesTitle = New-Object Windows.Forms.Label
+$tilesTitle.Dock = 'Top'
+$tilesTitle.Height = px 28
+$tilesTitle.Font = $F.ToolName
+$tilesTitle.ForeColor = $C.Muted
+$tilesTitle.TextAlign = 'BottomLeft'
+$tilesTitle.Text = 'ACESSO RÁPIDO'
+$homePage.Controls.Add($tilesTitle)
+
+$healthRow = New-Object Windows.Forms.Panel
+$healthRow.Dock = 'Top'
+$healthRow.Height = px 232
+$homePage.Controls.Add($healthRow)
+
+# -- lista de diagnóstico (direita)
+$alertsWrap = New-Object Windows.Forms.Panel
+$alertsWrap.Dock = 'Fill'
+$alertsWrap.Padding = [Windows.Forms.Padding]::new((px 12), 0, (px 6), (px 10))
+$healthRow.Controls.Add($alertsWrap)
+
+$alertsBox = New-Object Windows.Forms.Panel
+$alertsBox.Dock = 'Fill'
+$alertsBox.Padding = [Windows.Forms.Padding]::new((px 10), (px 38), (px 8), (px 10))
+Set-DoubleBuffer $alertsBox
+$alertsWrap.Controls.Add($alertsBox)
+$alertsBox.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $g.Clear($C.Back)
+    Draw-Box $g (Rect 0 0 ($s.Width - 1) ($s.Height - 1)) $C.Card $C.Border (px 12)
+    Draw-Text $g (G 0xE9D9) $F.NavIcon (Rect (px 12) (px 8) (px 24) (px 24)) $C.Cyan $TF_C
+    Draw-Text $g 'Diagnóstico rápido do PC' $F.ToolName (Rect (px 40) (px 8) (px 260) (px 24)) $C.White $TF_L
+    $n = @($Script:HealthChecks).Count
+    $txt = if ($Script:HealthBusy) { 'Analisando o computador...' } elseif ($n) { "$n itens verificados  •  Resolver corrige  •  lupa pesquisa a solução" } else { '' }
+    Draw-Text $g $txt $F.ToolDesc (Rect (px 300) (px 8) ($s.Width - (px 316)) (px 24)) $C.Muted $TF_R
+})
+
+$alertsFlow = New-Object Windows.Forms.FlowLayoutPanel
+$alertsFlow.Dock = 'Fill'
+$alertsFlow.AutoScroll = $true
+$alertsFlow.FlowDirection = 'LeftToRight'
+$alertsFlow.WrapContents = $true
+$alertsFlow.BackColor = $C.Card
+$alertsBox.Controls.Add($alertsFlow)
+
+function Get-AlertRowWidth {
+    $w = $alertsFlow.ClientSize.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - (px 4)
+    if ($w -ge (px 760)) { [int](($w - (px 8)) / 2) } else { [Math]::Max((px 200), $w) }
+}
+$alertsFlow.Add_Resize({
+    $w = Get-AlertRowWidth
+    foreach ($row in @($alertsFlow.Controls)) { $row.Width = $w }
+})
+
+function Get-RowZones([int]$w, $k) {
+    $z = @{ Fix = $null; Search = $null }
+    if ($k.State -eq 'ok') { return $z }
+    if ($k.Fix) { $z.Fix = @(($w - (px 92)), $w); $z.Search = @(($w - (px 122)), ($w - (px 94))) }
+    else { $z.Search = @(($w - (px 32)), $w) }
+    $z
+}
+$rowPaint = {
+    param($s, $e)
+    $g = $e.Graphics; $t = $s.Tag; $k = $t.Check
+    $g.Clear($C.Card)
+    $z = Get-RowZones $s.Width $k
+    if ($t.Hover -and $k.State -ne 'ok') { Draw-Box $g (Rect 0 0 ($s.Width - 1) ($s.Height - 1)) $C.CardHover $null (px 6) }
+    $col = switch ($k.State) { 'ok' { $C.Green } 'warn' { $C.Amber } default { $C.Red } }
+    $glyph = switch ($k.State) { 'ok' { G 0xE73E } 'warn' { G 0xE7BA } default { G 0xEA39 } }
+    Draw-Text $g $glyph $F.RowIcon (Rect (px 4) 0 (px 26) $s.Height) $col $TF_C
+    $nameW = [Math]::Min((px 190), [int]($s.Width * 0.38))
+    Draw-Text $g $k.Name $F.ToolName (Rect (px 32) 0 $nameW $s.Height) $C.White $TF_L
+    $fim = if ($z.Search) { $z.Search[0] - (px 4) } else { $s.Width - (px 8) }
+    Draw-Text $g $k.Detail $F.ToolDesc (Rect ((px 36) + $nameW) 0 ($fim - (px 36) - $nameW) $s.Height) $C.Muted $TF_L
+    if ($z.Search) { Draw-Text $g (G 0xE721) $F.RowIcon (Rect $z.Search[0] 0 ($z.Search[1] - $z.Search[0]) $s.Height) $C.Muted $TF_C }
+    if ($z.Fix) { Draw-Text $g 'Resolver  ›' $F.Btn (Rect $z.Fix[0] 0 ($z.Fix[1] - $z.Fix[0] - (px 6)) $s.Height) $C.Cyan $TF_R }
+    $pen = New-Object Drawing.Pen($C.Border); $g.DrawLine($pen, (px 32), $s.Height - 1, $s.Width - (px 4), $s.Height - 1); $pen.Dispose()
+}
+$rowClick = {
+    param($s, $e)
+    $k = $s.Tag.Check
+    if ($k.State -eq 'ok') { return }
+    $x = $s.PointToClient([Windows.Forms.Control]::MousePosition).X
+    $z = Get-RowZones $s.Width $k
+    if ($z.Search -and $x -ge $z.Search[0] -and $x -le $z.Search[1]) { Open-WebSearch ("Windows $($k.Name) $($k.Detail) como resolver"); return }
+    if ($k.Fix) { Invoke-HealthFix $k.Fix }
+}
+
+# -- nota de saúde (esquerda)
+$scoreCard = New-Object Windows.Forms.Panel
+$scoreCard.Dock = 'Left'
+$scoreCard.Width = px 316
+$scoreCard.Tag = @{ Score = -1; Label = 'Analisando...'; Bad = 0; Warn = 0; Time = '' }
+Set-DoubleBuffer $scoreCard
+$healthRow.Controls.Add($scoreCard)
+
+function Get-ScoreColor([int]$score) {
+    if ($score -lt 0) { $C.Cyan } elseif ($score -ge 85) { $C.Green } elseif ($score -ge 50) { $C.Amber } else { $C.Red }
+}
+$scoreCard.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics; $t = $s.Tag
+    $g.Clear($C.Back)
+    Draw-Box $g (Rect 0 0 ($s.Width - 1) ($s.Height - (px 11))) $C.Card $C.Border (px 12)
+    $ring = Rect (px 20) (px 20) (px 112) (px 112)
+    $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $pen = New-Object Drawing.Pen($C.Border, [single](px 10)); $g.DrawEllipse($pen, $ring); $pen.Dispose()
+    $col = Get-ScoreColor $t.Score
+    if ($t.Score -gt 0) {
+        $pen = New-Object Drawing.Pen($col, [single](px 10))
+        $pen.StartCap = [Drawing.Drawing2D.LineCap]::Round; $pen.EndCap = [Drawing.Drawing2D.LineCap]::Round
+        $g.DrawArc($pen, $ring, [single]-90, [single](3.6 * $t.Score)); $pen.Dispose()
+    }
+    $num = if ($t.Score -ge 0) { [string]$t.Score } else { '...' }
+    Draw-Text $g $num $F.Score (Rect $ring.X ($ring.Y + (px 24)) $ring.Width (px 46)) $C.White $TF_C
+    Draw-Text $g 'de 100' $F.ToolDesc (Rect $ring.X ($ring.Y + (px 68)) $ring.Width (px 18)) $C.Muted $TF_C
+    $x = px 148; $w = $s.Width - $x - (px 12)
+    Draw-Text $g 'SAÚDE DO COMPUTADOR' $F.Badge (Rect $x (px 26) $w (px 16)) $C.Muted $TF_L
+    Draw-Text $g $t.Label $F.MetricVal (Rect $x (px 42) $w (px 30)) $col $TF_L
+    if ($t.Score -ge 0) {
+        Draw-Text $g ('{0} crítico(s)  •  {1} aviso(s)' -f $t.Bad, $t.Warn) $F.ToolDesc (Rect $x (px 76) $w (px 18)) $C.White $TF_L
+        Draw-Text $g ('Verificado às ' + $t.Time) $F.ToolDesc (Rect $x (px 96) $w (px 18)) $C.Muted $TF_L
+    } else {
+        Draw-Text $g 'Aguarde alguns segundos...' $F.ToolDesc (Rect $x (px 76) $w (px 18)) $C.Muted $TF_L
+    }
+})
+$btnCheck = New-FlatButton 'Verificar agora' $C.Accent { Start-HealthCheck }
+$btnCheck.AutoSize = $false
+$btnCheck.Size = [Drawing.Size]::new((px 126), (px 34))
+$btnQuick = New-FlatButton 'Otimização rápida' $C.Border { Invoke-HealthFix 'Otimização rápida (1 clique)' }
+$btnQuick.AutoSize = $false
+$btnQuick.Size = [Drawing.Size]::new((px 142), (px 34))
+$scoreCard.Controls.Add($btnCheck)
+$scoreCard.Controls.Add($btnQuick)
+$scoreCard.Add_Resize({
+    param($s, $e)
+    $y = $s.Height - (px 11) - $btnCheck.Height - (px 16)
+    $btnCheck.Location = [Drawing.Point]::new((px 20), $y)
+    $btnQuick.Location = [Drawing.Point]::new((px 20) + $btnCheck.Width + (px 8), $y)
+})
+
+# -- lógica da verificação de saúde
+$Script:HealthChecks = @()
+$Script:HealthBusy = $false
+function Start-HealthCheck {
+    if ($Script:HealthBusy) { return }
+    $Script:HealthBusy = $true
+    $btnCheck.Enabled = $false
+    if ($scoreCard.Tag.Score -ge 0) { $scoreCard.Tag.Label = 'Atualizando...' }
+    $scoreCard.Invalidate(); $alertsBox.Invalidate()
+    Start-BgJob 'Get-Health' @{} { param($out, $st) Update-HealthUI @($out) } $null
+}
+function Update-HealthUI($checks) {
+    $Script:HealthBusy = $false
+    $btnCheck.Enabled = $true
+    $lista = @($checks | Where-Object { $_ -and $_.PSObject.Properties['State'] })
+    $ordem = @{ bad = 0; warn = 1; ok = 2 }
+    $lista = @($lista | Sort-Object { $ordem[[string]$_.State] })
+    $Script:HealthChecks = $lista
+    $t = $scoreCard.Tag
+    $t.Score = Get-HealthScore $lista
+    $t.Bad = @($lista | Where-Object { $_.State -eq 'bad' }).Count
+    $t.Warn = @($lista | Where-Object { $_.State -eq 'warn' }).Count
+    $t.Label = if ($t.Score -ge 85) { 'Excelente' } elseif ($t.Score -ge 70) { 'Bom' } elseif ($t.Score -ge 50) { 'Precisa de atenção' } else { 'Crítico' }
+    $t.Time = Get-Date -Format 'HH:mm'
+    $scoreCard.Invalidate()
+    $alertsFlow.SuspendLayout()
+    foreach ($row in @($alertsFlow.Controls)) { $row.Dispose() }
+    $w = Get-AlertRowWidth
+    foreach ($chk in $lista) {
+        $row = New-Card $w (px 34) @{ Check = $chk } $rowPaint $rowClick
+        $row.Margin = [Windows.Forms.Padding]::new(0, 0, (px 4), (px 2))
+        $row.BackColor = $C.Card
+        if ($chk.State -eq 'ok') { $row.Cursor = [Windows.Forms.Cursors]::Default }
+        $alertsFlow.Controls.Add($row)
+    }
+    $alertsFlow.ResumeLayout()
+    $alertsBox.Invalidate()
+    Write-Log 'Verificação de saúde' ("nota {0} ({1} crítico(s), {2} aviso(s))" -f $t.Score, $t.Bad, $t.Warn)
+}
+function Invoke-HealthFix([string]$name) {
+    $task = $Tasks | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+    if (-not $task) { return }
+    if (-not $task.Ui) { Show-Section $task.Sec }
+    Invoke-Task $task $true
+}
+
+$tilePaint = {
+    param($s, $e)
+    $g = $e.Graphics; $t = $s.Tag
+    $g.Clear($C.Back)
+    $fill = if ($t.Hover) { $C.CardHover } else { $C.Card }
+    $border = if ($t.Hover) { $C.Cyan } else { $C.Border }
+    Draw-Box $g (Rect 1 1 ($s.Width - 3) ($s.Height - 3)) $fill $border (px 12)
+    Draw-Text $g $t.Glyph $F.TileIcon (Rect 0 (px 10) $s.Width (px 42)) $C.Cyan $TF_C
+    Draw-Text $g $t.Title $F.TileText (Rect (px 8) (px 56) ($s.Width - (px 16)) ($s.Height - (px 60))) $C.White $TF_CW
+}
+$tileClick = {
+    param($s, $e)
+    $t = $s.Tag
+    if ($t.Dialog) { Show-TcpDialog; return }
+    Show-Section $t.Go
+    if ($t.Run) { $task = $Tasks | Where-Object { $_.Name -eq $t.Run } | Select-Object -First 1; if ($task) { Invoke-Task $task $true } }
+}
+foreach ($tile in $HomeTiles) { $tilesFlow.Controls.Add((New-Card (px 196) (px 106) $tile $tilePaint $tileClick)) }
+
+# ---- página de seção: ferramentas + console
+$sectionPage = New-Object Windows.Forms.Panel
+$sectionPage.Dock = 'Fill'
+$sectionPage.Visible = $false
+$content.Controls.Add($sectionPage)
+
+$split = New-Object Windows.Forms.SplitContainer
+$split.Dock = 'Fill'
+$split.Orientation = 'Horizontal'
+$split.BackColor = $C.Back
+$split.SplitterWidth = px 8
+$sectionPage.Controls.Add($split)
+
+$toolsFlow = New-Object Windows.Forms.FlowLayoutPanel
+$toolsFlow.Dock = 'Fill'
+$toolsFlow.AutoScroll = $true
+$toolsFlow.BackColor = $C.Back
+$split.Panel1.Controls.Add($toolsFlow)
+
+$rtb = New-Object Windows.Forms.RichTextBox
+$rtb.Dock = 'Fill'
+$rtb.ReadOnly = $true
+$rtb.BorderStyle = 'None'
+$rtb.BackColor = $C.Console
+$rtb.ForeColor = $C.White
+$rtb.Font = $F.Mono
+$rtb.WordWrap = $false
+$rtb.DetectUrls = $false
+$rtb.HideSelection = $false
+$split.Panel2.Controls.Add($rtb)
+
+$consoleBar = New-Object Windows.Forms.Panel
+$consoleBar.Dock = 'Top'
+$consoleBar.Height = px 40
+$consoleBar.BackColor = $C.Card
+$split.Panel2.Controls.Add($consoleBar)
+
+$statusLbl = New-Object Windows.Forms.Label
+$statusLbl.Dock = 'Fill'
+$statusLbl.TextAlign = 'MiddleLeft'
+$statusLbl.Font = $F.Btn
+$statusLbl.ForeColor = $C.Cyan
+$statusLbl.Padding = [Windows.Forms.Padding]::new((px 10), 0, 0, 0)
+$statusLbl.Text = 'Pronto.'
+$consoleBar.Controls.Add($statusLbl)
+
+# barra de carregamento fina e animada (substitui o bloco verde)
+$busyBar = New-Object Windows.Forms.Panel
+$busyBar.Dock = 'Bottom'
+$busyBar.Height = px 3
+$busyBar.Tag = @{ Pos = 0 }
+Set-DoubleBuffer $busyBar
+$busyBar.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $g.Clear($C.Card)
+    if (-not $Script:Run) { return }
+    $w = $s.Width; $seg = [int]($w * 0.22)
+    $x = ($s.Tag.Pos % ($w + $seg)) - $seg
+    $br = New-Object Drawing.SolidBrush($C.Border); $g.FillRectangle($br, 0, 0, $w, $s.Height); $br.Dispose()
+    $br = New-Object Drawing.SolidBrush($C.Cyan); $g.FillRectangle($br, $x, 0, $seg, $s.Height); $br.Dispose()
+})
+$animTimer = New-Object Windows.Forms.Timer
+$animTimer.Interval = 30
+$animTimer.Add_Tick({ $busyBar.Tag.Pos += (px 12); $busyBar.Invalidate() })
+
+$consoleBtns = New-Object Windows.Forms.FlowLayoutPanel
+$consoleBtns.Dock = 'Right'
+$consoleBtns.AutoSize = $true
+$consoleBtns.WrapContents = $false
+$consoleBtns.BackColor = $C.Card
+$consoleBar.Controls.Add($consoleBtns)
+$btnCancel = New-FlatButton 'Cancelar' $C.Red { Stop-CurrentTask }
+$btnCancel.Enabled = $false
+$consoleBtns.Controls.Add($btnCancel)
+$consoleBtns.Controls.Add((New-FlatButton 'Copiar' $C.Accent { Copy-Output }))
+$consoleBtns.Controls.Add((New-FlatButton 'PDF' $C.Accent { Export-ConsolePdf }))
+$consoleBtns.Controls.Add((New-FlatButton 'TXT' $C.Accent { Save-Output }))
+$consoleBtns.Controls.Add((New-FlatButton 'Pesquisar erro' $C.Border { Search-ConsoleError }))
+$consoleBtns.Controls.Add((New-FlatButton 'Perguntar à IA' $C.Border { Ask-AiConsole }))
+$consoleBtns.Controls.Add((New-FlatButton 'Limpar' $C.Border { $rtb.Clear() }))
+$consoleBar.Controls.Add($busyBar)
+
+$sectionTitle = New-Object Windows.Forms.Label
+$sectionTitle.Dock = 'Top'
+$sectionTitle.Height = px 26
+$sectionTitle.Font = $F.Sub
+$sectionTitle.ForeColor = $C.Muted
+$sectionTitle.Text = 'Clique numa ferramenta para executar. ADMIN = exige administrador. O resultado aparece no console e pode virar PDF.'
+$sectionPage.Controls.Add($sectionTitle)
+
+$toolPaint = {
+    param($s, $e)
+    $g = $e.Graphics; $t = $s.Tag; $task = $t.Task
+    $g.Clear($C.Back)
+    $fill = if ($t.Hover) { $C.CardHover } else { $C.Card }
+    $border = if ($t.Hover) { $C.Cyan } else { $C.Border }
+    Draw-Box $g (Rect 1 1 ($s.Width - 3) ($s.Height - 3)) $fill $border (px 10)
+    $glyph = if ($task.Ui) { G 0xE8A7 } elseif ($task.Confirm) { G 0xE7BA } else { G 0xE768 }
+    $gcol = if ($task.Confirm -and -not $task.Ui) { $C.Amber } else { $C.Cyan }
+    Draw-Text $g $glyph $F.ToolIcon (Rect (px 8) 0 (px 36) $s.Height) $gcol $TF_C
+    $badgeW = 0
+    if ($task.Admin) {
+        $badgeW = px 50
+        $br = Rect ($s.Width - $badgeW - (px 10)) (px 9) $badgeW (px 17)
+        $col = if ($IsAdmin) { $C.Green } else { $C.Amber }
+        Draw-Box $g $br $C.Card $col (px 8)
+        Draw-Text $g 'ADMIN' $F.Badge $br $col $TF_C
+    }
+    Draw-Text $g $task.Name $F.ToolName (Rect (px 48) (px 7) ($s.Width - (px 58) - $badgeW) (px 22)) $C.White $TF_L
+    Draw-Text $g $task.Desc $F.ToolDesc (Rect (px 48) (px 30) ($s.Width - (px 58)) ($s.Height - (px 34))) $C.Muted $TF_WRAP
+}
+$toolClick = { param($s, $e) Invoke-Task $s.Tag.Task }
+
+# ---- navegação
+$Script:CurrentSection = 'inicio'
+$Script:SplitDone = $false
+$navPaint = {
+    param($s, $e)
+    $g = $e.Graphics; $t = $s.Tag
+    $g.Clear($C.Side)
+    $r = Rect (px 10) (px 2) ($s.Width - (px 20)) ($s.Height - (px 4))
+    if ($Script:CurrentSection -eq $t.Key) { Draw-Box $g $r $C.Accent $null (px 8); $fc = $C.White }
+    elseif ($t.Hover) { Draw-Box $g $r $C.Card $null (px 8); $fc = $C.White }
+    else { $fc = $C.Muted }
+    Draw-Text $g $t.Glyph $F.NavIcon (Rect (px 20) 0 (px 28) $s.Height) $fc $TF_C
+    Draw-Text $g $t.Title $F.Nav (Rect (px 56) 0 ($s.Width - (px 62)) $s.Height) $fc $TF_L
+}
+$navClick = { param($s, $e) Show-Section $s.Tag.Key }
+foreach ($sec in $Sections) {
+    $nb = New-Card (px 214) (px 36) $sec $navPaint $navClick
+    $nb.Margin = [Windows.Forms.Padding]::new(0, 0, 0, (px 2))
+    $nb.BackColor = $C.Side
+    $nav.Controls.Add($nb)
+}
+
+$ToolCardH = px 64
+function Get-ToolColumns {
+    $avail = $toolsFlow.ClientSize.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - (px 4)
+    [Math]::Max(1, [int][Math]::Floor($avail / (px 262)))
+}
+function Update-ToolLayout {
+    $cards = @($toolsFlow.Controls)
+    if (-not $cards.Count) { return }
+    $avail = $toolsFlow.ClientSize.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - (px 4)
+    $cols = Get-ToolColumns
+    $w = [Math]::Min((px 420), [int][Math]::Floor($avail / $cols) - (px 8))
+    foreach ($cd in $cards) { if ($cd.Width -ne $w) { $cd.Width = $w } }
+    # ajusta a divisória para mostrar todas as ferramentas sem rolar (até 62% da altura)
+    $rows = [Math]::Ceiling($cards.Count / $cols)
+    $need = $rows * ($ToolCardH + (px 8)) + (px 6)
+    $dist = [Math]::Max((px 90), [Math]::Min($need, [int]($split.Height * 0.62)))
+    try { if ([Math]::Abs($split.SplitterDistance - $dist) -gt 2) { $split.SplitterDistance = $dist } } catch { }
+}
+$toolsFlow.Add_Resize({ Update-ToolLayout })
+
+function Show-Section([string]$key) {
+    $Script:CurrentSection = $key
+    foreach ($ctl in $nav.Controls) { $ctl.Invalidate() }
+    $header.Invalidate()
+    if ($key -eq 'inicio') { $sectionPage.Visible = $false; $assistPage.Visible = $false; $homePage.Visible = $true; return }
+    if ($key -eq 'assistente') { $sectionPage.Visible = $false; $homePage.Visible = $false; $assistPage.Visible = $true; [void]$askBox.Focus(); return }
+    if (-not $Script:SplitDone) {
+        try { $split.Panel1MinSize = px 90; $split.Panel2MinSize = px 140; $Script:SplitDone = $true } catch { }
+    }
+    $toolsFlow.SuspendLayout()
+    foreach ($ctl in @($toolsFlow.Controls)) { $ctl.Dispose() }
+    foreach ($task in ($Tasks | Where-Object { $_.Sec -eq $key })) {
+        $card = New-Card (px 300) $ToolCardH @{ Task = $task } $toolPaint $toolClick
+        $card.Margin = [Windows.Forms.Padding]::new((px 4))
+        $toolsFlow.Controls.Add($card)
+    }
+    $toolsFlow.ResumeLayout()
+    $homePage.Visible = $false
+    $assistPage.Visible = $false
+    $sectionPage.Visible = $true
+    Update-ToolLayout
+}
+
+# ---- Assistente de Solução: descreva o problema e receba o roteiro de ferramentas
+$Runbook = @(
+    @{ Keys = 'impress|imprim|spool|fila|scanner|digitaliz'; Title = 'Impressão'; Tip = 'Comece pelo diagnóstico: ele mostra spooler, status de cada impressora, fila e se a impressora de rede responde.'; Steps = @('Diagnóstico de impressão', 'Destravar fila de impressão', 'Testar impressoras de rede', 'Reiniciar spooler', 'Listar impressoras', 'Imprimir página de teste') }
+    @{ Keys = 'internet|rede|wi-?fi|wifi|conex|dns|site|naveg|cai a|caindo|sem acesso'; Title = 'Rede e internet'; Tip = 'Os testes dizem se o problema é no cabo/Wi-Fi, no roteador (gateway), no DNS ou na internet.'; Steps = @('Testes de conectividade', 'Teste de velocidade', 'Latência e perda de pacotes', 'Limpar cache de DNS', 'Renovar IP (DHCP)', 'Reset de rede (IP, Winsock e DNS)') }
+    @{ Keys = 'lent|travand|trava|devagar|demor|desempenho|pesad|congel'; Title = 'Computador lento ou travando'; Tip = 'Veja a nota de saúde, o que está consumindo CPU e memória e o que abre junto com o Windows.'; Steps = @('Verificação geral do PC', 'Gerenciador de processos', 'Otimização rápida (1 clique)', 'Programas na inicialização', 'Detalhes dos discos', 'Detalhes da memória RAM') }
+    @{ Keys = 'deslig|reinici|tela azul|bsod|apag|sozinh|queda de energia|superaquec|esquent'; Title = 'Desliga ou reinicia sozinho'; Tip = 'A investigação lê o registro do Windows e separa tela azul, falta de energia/bateria, superaquecimento e desligamento pelo Windows Update.'; Steps = @('Investigar desligamentos inesperados', 'Exame completo do PC (PDF)', 'Relatório de bateria', 'Dispositivos com erro', 'Teste de memória RAM', 'Reparo completo (DISM + SFC)') }
+    @{ Keys = 'driver|som|audio|video|usb|bluetooth|webcam|camera|mouse|teclado|touchpad|monitor|tela preta|placa'; Title = 'Drivers e dispositivos'; Tip = 'Liste os dispositivos com erro (com o significado do código) e procure drivers novos no Windows Update.'; Steps = @('Dispositivos com erro', 'Gerenciador de dispositivos', 'Procurar drivers no Windows Update', 'Instalar drivers do Windows Update', 'Drivers antigos (mais de 3 anos)', 'Backup dos drivers') }
+    @{ Keys = 'teams|reuniao|chamada'; Title = 'Microsoft Teams'; Tip = 'Limpar o cache resolve a maioria dos problemas do Teams sem perder conversas.'; Steps = @('Limpar cache do Teams', 'Testes de conectividade', 'Outlook e Teams em execução', 'Vínculo com a Microsoft (Entra/Intune)') }
+    @{ Keys = 'outlook|office|word|excel|e-?mail|correio|powerpoint'; Title = 'Office e Outlook'; Tip = 'Confira a conexão com o Microsoft 365 e faça o reparo rápido do Office.'; Steps = @('Testes de conectividade', 'Outlook e Teams em execução', 'Reparar Office', 'Status do Office (volume)') }
+    @{ Keys = 'erp|winthor|intor|sql|oracle|banco|servidor|nao conecta|sistema da empresa'; Title = 'ERP / servidor / banco de dados'; Tip = 'O teste de conexão diz se é rede, servidor/firewall ou configuração.'; Steps = @('Testar conexão (SQL / ERP)', 'Testar lista de servidores', 'Unidades de rede mapeadas', 'Testes de conectividade') }
+    @{ Keys = 'disco|espaco|cheio|armazen|hd|ssd'; Title = 'Disco e espaço'; Tip = 'Libere espaço com segurança e confira a saúde do HD/SSD.'; Steps = @('Detalhes dos discos', 'Otimização rápida (1 clique)', 'Limpeza de componentes do Windows', 'Saúde do disco (HD/SSD)', 'Verificar o disco do sistema') }
+    @{ Keys = 'ativ|licen|chave|original|pirata'; Title = 'Ativação e licença'; Tip = 'Use somente licenças válidas e o KMS autorizado pela empresa.'; Steps = @('Status da ativação do Windows', 'Detalhes da licença do Windows', 'Licenças instaladas (diagnóstico)', 'Inserir chave original do Windows') }
+    @{ Keys = 'virus|malware|propaganda|anuncio|hack|invad|antivirus|defender'; Title = 'Segurança e vírus'; Tip = 'Atualize as assinaturas e faça uma verificação rápida.'; Steps = @('Status do Defender', 'Atualizar assinaturas do Defender', 'Verificação rápida do Defender', 'Status do firewall') }
+    @{ Keys = 'atualiza|update|windows update'; Title = 'Windows Update'; Tip = 'Veja o que está pendente; se o Update falha, faça o reparo completo.'; Steps = @('Atualizações pendentes', 'Atualizações instaladas', 'Abrir Windows Update', 'Reparo completo (DISM + SFC)') }
+    @{ Keys = 'bateria|carreg|tomada|autonomia'; Title = 'Bateria e energia'; Tip = 'O relatório mostra a capacidade atual da bateria comparada à original.'; Steps = @('Relatório de bateria', 'Detalhes do processador', 'Plano de energia', 'Investigar desligamentos inesperados') }
+    @{ Keys = 'intune|entra|azure|politica|empresa|dominio'; Title = 'Intune / Entra ID'; Tip = 'Confira o vínculo do PC com a empresa e force a sincronização.'; Steps = @('Vínculo com a Microsoft (Entra/Intune)', 'Sincronizar com o Intune', 'Acesso corporativo / Intune') }
+)
+function ConvertTo-Plain([string]$t) {
+    $n = $t.ToLowerInvariant().Normalize([Text.NormalizationForm]::FormD)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $n.ToCharArray()) { if ([Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch) -ne [Globalization.UnicodeCategory]::NonSpacingMark) { [void]$sb.Append($ch) } }
+    $sb.ToString()
+}
+
+$assistPage = New-Object Windows.Forms.Panel
+$assistPage.Dock = 'Fill'
+$assistPage.Visible = $false
+$content.Controls.Add($assistPage)
+
+$assistResults = New-Object Windows.Forms.FlowLayoutPanel
+$assistResults.Dock = 'Fill'
+$assistResults.AutoScroll = $true
+$assistResults.Padding = [Windows.Forms.Padding]::new(0, (px 8), 0, 0)
+$assistPage.Controls.Add($assistResults)
+
+$assistTop = New-Object Windows.Forms.Panel
+$assistTop.Dock = 'Top'
+$assistTop.Height = px 150
+Set-DoubleBuffer $assistTop
+$assistPage.Controls.Add($assistTop)
+$assistTop.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $g.Clear($C.Back)
+    Draw-Box $g (Rect 0 0 ($s.Width - 1) ($s.Height - 1)) $C.Card $C.Border (px 12)
+    Draw-Text $g (G 0xE99A) $F.ToolIcon (Rect (px 12) (px 10) (px 30) (px 28)) $C.Cyan $TF_C
+    Draw-Text $g 'Descreva o problema com as palavras do usuário' $F.ToolName (Rect (px 46) (px 10) ($s.Width - (px 60)) (px 28)) $C.White $TF_L
+    Draw-Text $g 'Exemplos: impressora não imprime  •  internet caindo  •  PC lento  •  notebook desligando sozinho  •  Teams não abre  •  WinThor não conecta' $F.ToolDesc (Rect (px 16) (px 120) ($s.Width - (px 30)) (px 20)) $C.Muted $TF_L
+})
+$askBox = New-Object Windows.Forms.TextBox
+$askBox.Font = New-Object Drawing.Font('Segoe UI', 11)
+$askBox.BackColor = $C.Console
+$askBox.ForeColor = $C.White
+$askBox.BorderStyle = 'FixedSingle'
+$askBox.Location = [Drawing.Point]::new((px 16), (px 42))
+$assistTop.Controls.Add($askBox)
+$btnAsk = New-FlatButton 'Analisar e sugerir solução' $C.Accent { Invoke-Assistant }
+$btnWeb = New-FlatButton 'Pesquisar na internet' $C.Border {
+    $q = $askBox.Text.Trim(); if (-not $q) { [void]$askBox.Focus(); return }
+    Open-WebSearch ("Windows $OsName " + $q + ' como resolver')
+}
+$btnAi = New-FlatButton 'Perguntar à IA (com dados do PC)' $C.Border {
+    $q = $askBox.Text.Trim(); if (-not $q) { [void]$askBox.Focus(); return }
+    Open-AiHelp $q
+}
+foreach ($b in @($btnAsk, $btnWeb, $btnAi)) { $b.AutoSize = $false; $b.Height = px 32; $assistTop.Controls.Add($b) }
+$btnAsk.Width = px 210; $btnWeb.Width = px 180; $btnAi.Width = px 250
+$assistTop.Add_Resize({
+    param($s, $e)
+    $askBox.Width = $s.Width - (px 32)
+    $y = px 80
+    $btnAsk.Location = [Drawing.Point]::new((px 16), $y)
+    $btnWeb.Location = [Drawing.Point]::new($btnAsk.Right + (px 8), $y)
+    $btnAi.Location = [Drawing.Point]::new($btnWeb.Right + (px 8), $y)
+})
+$askBox.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Enter') { $e.SuppressKeyPress = $true; Invoke-Assistant } })
+
+$groupPaint = {
+    param($s, $e)
+    $g = $e.Graphics; $t = $s.Tag
+    $g.Clear($C.Back)
+    Draw-Text $g $t.Title $F.TileText (Rect (px 4) (px 4) ($s.Width - (px 8)) (px 22)) $C.Cyan $TF_L
+    Draw-Text $g $t.Tip $F.ToolDesc (Rect (px 4) (px 26) ($s.Width - (px 8)) (px 20)) $C.Muted $TF_L
+}
+$assistToolClick = { param($s, $e) Invoke-HealthFix $s.Tag.Task.Name }
+function Add-AssistGroup([string]$Title, [string]$Tip, [string[]]$Steps) {
+    $w = $assistResults.ClientSize.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - (px 8)
+    $hd = New-Object Windows.Forms.Panel
+    $hd.Size = [Drawing.Size]::new($w, (px 50))
+    $hd.Margin = [Windows.Forms.Padding]::new((px 2), (px 6), (px 2), 0)
+    $hd.Tag = @{ Title = $Title; Tip = $Tip; Header = $true }
+    Set-DoubleBuffer $hd
+    $hd.Add_Paint($groupPaint)
+    $assistResults.Controls.Add($hd)
+    $cols = [Math]::Max(1, [int][Math]::Floor($w / (px 262)))
+    $cw = [Math]::Min((px 420), [int][Math]::Floor($w / $cols) - (px 8))
+    $ultimo = $null
+    foreach ($nome in $Steps) {
+        $task = $Tasks | Where-Object { $_.Name -eq $nome } | Select-Object -First 1
+        if (-not $task) { continue }
+        $card = New-Card $cw $ToolCardH @{ Task = $task } $toolPaint $assistToolClick
+        $card.Margin = [Windows.Forms.Padding]::new((px 4))
+        $assistResults.Controls.Add($card)
+        $ultimo = $card
+    }
+    if ($ultimo) { $assistResults.SetFlowBreak($ultimo, $true) }
+}
+function Invoke-Assistant {
+    $txt = $askBox.Text.Trim()
+    if (-not $txt) { [void]$askBox.Focus(); return }
+    $plano = ConvertTo-Plain $txt
+    $assistResults.SuspendLayout()
+    foreach ($ctl in @($assistResults.Controls)) { $ctl.Dispose() }
+    $achou = 0
+    foreach ($rule in $Runbook) {
+        if ($plano -notmatch $rule.Keys) { continue }
+        $achou++
+        Add-AssistGroup ("Roteiro: " + $rule.Title) $rule.Tip $rule.Steps
+    }
+    if (-not $achou) {
+        Add-AssistGroup 'Não encontrei um roteiro pronto para isso' 'Comece pela verificação geral e use "Pesquisar na internet" ou "Perguntar à IA" acima. A IA recebe os dados e a nota de saúde deste PC.' @('Verificação geral do PC', 'Exame completo do PC (PDF)', 'Erros críticos recentes', 'Dispositivos com erro')
+    }
+    $avisos = @($Script:HealthChecks | Where-Object { $_.State -ne 'ok' -and $_.Fix })
+    if ($avisos.Count) {
+        Add-AssistGroup 'Avisos de saúde deste PC' 'Itens que a verificação de saúde encontrou e que podem estar ligados ao problema.' @($avisos | ForEach-Object { $_.Fix } | Select-Object -Unique)
+    }
+    $assistResults.ResumeLayout()
+    Write-Log "Assistente: $txt" "$achou roteiro(s)"
+}
+$assistResults.Add_Resize({
+    $w = $assistResults.ClientSize.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - (px 8)
+    foreach ($ctl in @($assistResults.Controls)) { if ($ctl.Tag -and $ctl.Tag.Header) { $ctl.Width = $w } }
+})
+
+# ------------------------------------------------------------------ janelas de lista (processos e dispositivos)
+$Script:Grid = $null
+function Fill-Grid($gw) {
+    if (-not $gw -or $gw.Form.IsDisposed) { return }
+    $lv = $gw.Lv
+    $filtro = ConvertTo-Plain $gw.Search.Text.Trim()
+    $rows = @($gw.Rows)
+    if ($filtro) {
+        $rows = @($rows | Where-Object {
+                $row = $_
+                $txt = (@($gw.Cfg.Cols | ForEach-Object { [string]$row.($_.P) })) -join ' '
+                (ConvertTo-Plain $txt).Contains($filtro)
+            })
+    }
+    if ($gw.SortProp) { $rows = @($rows | Sort-Object -Property $gw.SortProp -Descending:$gw.Desc) }
+    $selKey = $null
+    if ($lv.SelectedItems.Count) { $selKey = $lv.SelectedItems[0].Tag.($gw.Cfg.Key) }
+    $lv.BeginUpdate()
+    $lv.Items.Clear()
+    foreach ($r in $rows) {
+        $it = $null
+        foreach ($col in $gw.Cfg.Cols) {
+            $v = $r.($col.P)
+            $txt = if ($null -eq $v -or "$v" -eq '') { '' } elseif ($col.Fmt) { $col.Fmt -f $v } else { [string]$v }
+            if ($null -eq $it) { $it = New-Object Windows.Forms.ListViewItem($txt) } else { [void]$it.SubItems.Add($txt) }
+        }
+        $it.Tag = $r
+        if ($gw.Cfg.Color) { $cor = & $gw.Cfg.Color $r; if ($cor) { $it.ForeColor = $cor } }
+        [void]$lv.Items.Add($it)
+        if ($null -ne $selKey -and $r.($gw.Cfg.Key) -eq $selKey) { $it.Selected = $true }
+    }
+    $lv.EndUpdate()
+    $txtStatus = if ($gw.Cfg.Status) { & $gw.Cfg.Status @($gw.Rows) } else { "$(@($gw.Rows).Count) itens" }
+    if ($filtro) { $txtStatus += "   •   filtro: $($rows.Count) item(ns)" }
+    $gw.StatusLbl.Text = $txtStatus
+}
+function Update-Grid {
+    $gw = $Script:Grid
+    if (-not $gw -or $gw.Busy -or $gw.Form.IsDisposed) { return }
+    $gw.Busy = $true
+    if (-not @($gw.Rows).Count) { $gw.StatusLbl.Text = 'Carregando...' }
+    Start-BgJob $gw.Cfg.Code @{} {
+        param($out, $st)
+        $st.Busy = $false
+        if ($st.Form.IsDisposed) { return }
+        $st.Rows = @($out | Where-Object { $_ -and $_.PSObject.Properties[$st.Cfg.Key] })
+        Fill-Grid $st
+    } $gw
+}
+function Export-GridPdf($gw) {
+    $itens = @($gw.Lv.Items | ForEach-Object { $_.Tag })
+    if (-not $itens.Count) { return }
+    $props = @($gw.Cfg.Cols | ForEach-Object { $col = $_; @{ n = $col.T; e = [scriptblock]::Create('$_.' + $col.P) } })
+    $linhas = @($gw.StatusLbl.Text, '') + @($itens | Select-Object -Property $props | Format-Table -AutoSize | Out-String -Width 260 -Stream)
+    Export-ReportPdf $gw.Cfg.Title ([string[]]$linhas)
+}
+function Show-GridWindow([hashtable]$Cfg) {
+    $gw = @{ Cfg = $Cfg; Rows = @(); SortProp = $Cfg.SortProp; Desc = [bool]$Cfg.SortDesc; Busy = $false }
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = "TM TECH - $($Cfg.Title)"
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.Size = [Drawing.Size]::new([Math]::Min((px 1240), $form.Width - (px 40)), [Math]::Min((px 720), $form.Height - (px 40)))
+    $dlg.BackColor = $C.Back
+    $dlg.ForeColor = $C.White
+    $dlg.Font = $F.ToolDesc
+    try { $dlg.Icon = $form.Icon } catch { }
+
+    $lv = New-Object Windows.Forms.ListView
+    $lv.Dock = 'Fill'
+    $lv.View = 'Details'
+    $lv.FullRowSelect = $true
+    $lv.GridLines = $false
+    $lv.HideSelection = $false
+    $lv.MultiSelect = $false
+    $lv.BorderStyle = 'None'
+    $lv.BackColor = $C.Console
+    $lv.ForeColor = $C.White
+    $lv.Font = New-Object Drawing.Font('Segoe UI', 9)
+    foreach ($col in $Cfg.Cols) {
+        $ch = $lv.Columns.Add($col.T, (px $col.W))
+        if ($col.N) { $ch.TextAlign = 'Right' }
+    }
+    Set-DoubleBuffer $lv
+    $dlg.Controls.Add($lv)
+
+    $bar = New-Object Windows.Forms.FlowLayoutPanel
+    $bar.Dock = 'Top'
+    $bar.Height = px 46
+    $bar.BackColor = $C.Card
+    $bar.Padding = [Windows.Forms.Padding]::new((px 8), (px 4), (px 8), 0)
+    $bar.WrapContents = $false
+    $dlg.Controls.Add($bar)
+
+    $lblBusca = New-Object Windows.Forms.Label
+    $lblBusca.Text = 'Filtrar:'
+    $lblBusca.AutoSize = $true
+    $lblBusca.Margin = [Windows.Forms.Padding]::new(0, (px 11), (px 4), 0)
+    $lblBusca.ForeColor = $C.Muted
+    $bar.Controls.Add($lblBusca)
+    $busca = New-Object Windows.Forms.TextBox
+    $busca.Width = px 220
+    $busca.Margin = [Windows.Forms.Padding]::new(0, (px 8), (px 10), 0)
+    $busca.BackColor = $C.Console
+    $busca.ForeColor = $C.White
+    $busca.BorderStyle = 'FixedSingle'
+    $bar.Controls.Add($busca)
+
+    $botoes = @(@{ T = 'Atualizar'; Color = $C.Accent; Do = { param($g1, $row) Update-Grid } }) + @($Cfg.Buttons) + @(@{ T = 'Exportar PDF'; Color = $C.Accent; Do = { param($g1, $row) Export-GridPdf $g1 } })
+    foreach ($bt in $botoes) {
+        $b = New-Object Windows.Forms.Button
+        $b.Text = $bt.T
+        $b.FlatStyle = 'Flat'
+        $b.FlatAppearance.BorderSize = 0
+        $b.BackColor = $bt.Color
+        $b.ForeColor = $C.White
+        $b.Font = $F.Btn
+        $b.AutoSize = $true
+        $b.Height = px 30
+        $b.Padding = [Windows.Forms.Padding]::new((px 6), 0, (px 6), 0)
+        $b.Margin = [Windows.Forms.Padding]::new(0, (px 4), (px 6), 0)
+        $b.Cursor = [Windows.Forms.Cursors]::Hand
+        $b.Tag = $bt.Do
+        $b.Add_Click({
+                param($s, $e)
+                $g1 = $Script:Grid
+                $row = $null
+                if ($g1.Lv.SelectedItems.Count) { $row = $g1.Lv.SelectedItems[0].Tag }
+                & $s.Tag $g1 $row
+            })
+        $bar.Controls.Add($b)
+    }
+
+    $rodape = New-Object Windows.Forms.Label
+    $rodape.Dock = 'Bottom'
+    $rodape.Height = px 28
+    $rodape.TextAlign = 'MiddleLeft'
+    $rodape.Padding = [Windows.Forms.Padding]::new((px 10), 0, 0, 0)
+    $rodape.BackColor = $C.Card
+    $rodape.ForeColor = $C.Cyan
+    $rodape.Font = $F.Btn
+    $dlg.Controls.Add($rodape)
+
+    $gw.Form = $dlg; $gw.Lv = $lv; $gw.Search = $busca; $gw.StatusLbl = $rodape
+    $Script:Grid = $gw
+
+    $busca.Add_TextChanged({ Fill-Grid $Script:Grid })
+    $lv.Add_ColumnClick({
+            param($s, $e)
+            $g1 = $Script:Grid
+            $col = $g1.Cfg.Cols[$e.Column]
+            $prop = if ($col.S) { $col.S } else { $col.P }
+            if ($g1.SortProp -eq $prop) { $g1.Desc = -not $g1.Desc } else { $g1.SortProp = $prop; $g1.Desc = [bool]$col.N }
+            Fill-Grid $g1
+        })
+    $tm = New-Object Windows.Forms.Timer
+    if ($Cfg.Interval) {
+        $tm.Interval = $Cfg.Interval
+        $tm.Add_Tick({ Update-Grid })
+        $tm.Start()
+    }
+    $dlg.Add_Shown({ Update-Grid })
+    Write-Log $Cfg.Title 'Aberto'
+    [void]$dlg.ShowDialog($form)
+    $tm.Stop(); $tm.Dispose()
+    $Script:Grid = $null
+    $dlg.Dispose()
+}
+
+$ProcCode = @'
+$antes = @{}
+foreach ($pr in Get-Process) { try { $antes[$pr.Id] = $pr.TotalProcessorTime.TotalMilliseconds } catch { } }
+Start-Sleep -Milliseconds 900
+$cores = [Environment]::ProcessorCount
+foreach ($pr in Get-Process) {
+    if ($pr.Id -eq 0) { continue }
+    $cpu = 0.0
+    try { if ($antes.ContainsKey($pr.Id)) { $cpu = [Math]::Min(100, [Math]::Round(($pr.TotalProcessorTime.TotalMilliseconds - $antes[$pr.Id]) / 9 / $cores, 1)) } } catch { }
+    $caminho = ''; $desc = ''; $emp = ''; $ver = ''; $ini = ''
+    try { $caminho = [string]$pr.Path } catch { }
+    try { $desc = [string]$pr.Description } catch { }
+    try { $emp = [string]$pr.Company } catch { }
+    try { $ver = [string]$pr.FileVersion } catch { }
+    try { $ini = $pr.StartTime.ToString('dd/MM HH:mm') } catch { }
+    [pscustomobject]@{ Name = $pr.ProcessName; Id = $pr.Id; Cpu = [double]$cpu; Mem = [Math]::Round($pr.WorkingSet64 / 1MB, 1); Desc = $desc; Company = $emp; Version = $ver; Start = $ini; Path = $caminho }
+}
+'@
+function Stop-GridProcess($row) {
+    if (-not $row) { [void][Windows.Forms.MessageBox]::Show('Selecione um processo na lista.', 'TM TECH'); return }
+    $protegidos = 'system', 'idle', 'registry', 'smss', 'csrss', 'wininit', 'winlogon', 'services', 'lsass', 'lsaiso', 'svchost', 'dwm', 'fontdrvhost', 'memory compression', 'secure system'
+    if ($row.Id -eq $PID -or $protegidos -contains ([string]$row.Name).ToLower()) { [void][Windows.Forms.MessageBox]::Show("'$($row.Name)' é um processo essencial do Windows e não deve ser finalizado.", 'TM TECH', 'OK', 'Warning'); return }
+    $r = [Windows.Forms.MessageBox]::Show("Finalizar '$($row.Name)' (PID $($row.Id))?`n$($row.Desc)`n`nDados não salvos nesse programa serão perdidos.", 'Finalizar processo', 'YesNo', 'Warning')
+    if ($r -ne 'Yes') { return }
+    try { Stop-Process -Id $row.Id -Force -ErrorAction Stop; Write-Log "Finalizar processo $($row.Name) ($($row.Id))" 'OK'; Update-Grid }
+    catch { [void][Windows.Forms.MessageBox]::Show("Não foi possível finalizar: $($_.Exception.Message)`n`nProcessos de outros usuários ou do sistema exigem o Modo Técnico.", 'TM TECH', 'OK', 'Warning') }
+}
+function Show-ProcessManager {
+    Show-GridWindow @{
+        Title = 'Gerenciador de processos'; Key = 'Id'; Code = $ProcCode; Interval = 4000; SortProp = 'Cpu'; SortDesc = $true
+        Cols = @(
+            @{ T = 'Processo'; P = 'Name'; W = 160 }, @{ T = 'PID'; P = 'Id'; W = 64; N = $true }, @{ T = 'CPU %'; P = 'Cpu'; W = 64; N = $true; Fmt = '{0:N1}' },
+            @{ T = 'Memória (MB)'; P = 'Mem'; W = 96; N = $true; Fmt = '{0:N0}' }, @{ T = 'Descrição'; P = 'Desc'; W = 220 }, @{ T = 'Fabricante'; P = 'Company'; W = 170 },
+            @{ T = 'Versão'; P = 'Version'; W = 110 }, @{ T = 'Iniciado'; P = 'Start'; W = 86 }, @{ T = 'Caminho'; P = 'Path'; W = 360 })
+        Color = { param($r) if ($r.Cpu -ge 40) { $C.Red } elseif ($r.Cpu -ge 10 -or $r.Mem -ge 1000) { $C.Amber } else { $null } }
+        Status = { param($todos) '{0} processos   •   CPU em uso: {1:N0}%   •   memória dos processos: {2:N1} GB   •   atualiza a cada 4 s   •   clique no título da coluna para ordenar' -f $todos.Count, [Math]::Min(100, [double]($todos | Measure-Object Cpu -Sum).Sum), ([double]($todos | Measure-Object Mem -Sum).Sum / 1024) }
+        Buttons = @(
+            @{ T = 'Finalizar processo'; Color = $C.Red; Do = { param($g1, $row) Stop-GridProcess $row } },
+            @{ T = 'Abrir local do arquivo'; Color = $C.Border; Do = { param($g1, $row) if ($row -and $row.Path) { Start-Process explorer.exe -ArgumentList ('/select,"{0}"' -f $row.Path) } } },
+            @{ T = 'O que é este processo?'; Color = $C.Border; Do = { param($g1, $row) if ($row) { Open-WebSearch ("processo $($row.Name).exe $($row.Desc) o que é") } } })
+    }
+}
+
+$DevCode = @'
+$codigos = @{ 1 = 'não configurado'; 3 = 'driver corrompido'; 10 = 'não pode iniciar'; 12 = 'recursos insuficientes'; 14 = 'reinicie o PC'; 18 = 'reinstale o driver'; 19 = 'registro corrompido'; 22 = 'desativado'; 24 = 'sem driver ou ausente'; 28 = 'driver não instalado'; 29 = 'desativado na BIOS'; 31 = 'não funciona corretamente'; 32 = 'serviço do driver desativado'; 37 = 'falha ao iniciar o driver'; 39 = 'driver corrompido ou ausente'; 43 = 'parou por erro (comum em USB)'; 48 = 'driver bloqueado'; 52 = 'assinatura do driver inválida' }
+$drv = @{}
+foreach ($d in @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue)) { if ($d.DeviceID) { $drv[$d.DeviceID] = $d } }
+foreach ($ent in @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue)) {
+    if (-not $ent.Name) { continue }
+    $d = $drv[$ent.PNPDeviceID]
+    $cod = [int]$ent.ConfigManagerErrorCode
+    $st = if ($cod -eq 0) { 'OK' } elseif ($cod -eq 22) { 'Desativado' } else { 'Erro' }
+    $ord = if ($st -eq 'Erro') { 0 } elseif ($st -eq 'Desativado') { 1 } else { 2 }
+    $fab = if ($d -and $d.Manufacturer) { $d.Manufacturer } else { $ent.Manufacturer }
+    $data = ''; $dataOrd = ''
+    if ($d -and $d.DriverDate) { $data = $d.DriverDate.ToString('dd/MM/yyyy'); $dataOrd = $d.DriverDate.ToString('yyyyMMdd') }
+    $prob = ''
+    if ($cod) { $prob = "código $cod - " + $(if ($codigos.ContainsKey($cod)) { $codigos[$cod] } else { 'erro' }) }
+    [pscustomobject]@{ Status = $st; Ord = $ord; Classe = [string]$ent.PNPClass; Nome = $ent.Name; Fabricante = $fab; Fornecedor = $(if ($d) { $d.DriverProviderName } else { '' }); Versao = $(if ($d) { $d.DriverVersion } else { '' }); Data = $data; DataOrd = $dataOrd; Problema = $prob; Id = $ent.PNPDeviceID }
+}
+'@
+function Show-DeviceList {
+    Show-GridWindow @{
+        Title = 'Dispositivos e drivers'; Key = 'Id'; Code = $DevCode; Interval = 0; SortProp = 'Ord'; SortDesc = $false
+        Cols = @(
+            @{ T = 'Status'; P = 'Status'; W = 84; S = 'Ord' }, @{ T = 'Classe'; P = 'Classe'; W = 110 }, @{ T = 'Dispositivo'; P = 'Nome'; W = 300 },
+            @{ T = 'Fabricante'; P = 'Fabricante'; W = 160 }, @{ T = 'Driver por'; P = 'Fornecedor'; W = 140 }, @{ T = 'Versão do driver'; P = 'Versao'; W = 130 },
+            @{ T = 'Data do driver'; P = 'Data'; W = 100; S = 'DataOrd' }, @{ T = 'Problema'; P = 'Problema'; W = 240 })
+        Color = { param($r) if ($r.Status -eq 'Erro') { $C.Red } elseif ($r.Status -eq 'Desativado') { $C.Amber } else { $null } }
+        Status = { param($todos) $err = @($todos | Where-Object { $_.Status -eq 'Erro' }).Count; '{0} dispositivos   •   {1} com erro   •   {2} desativado(s)   •   erros aparecem primeiro' -f $todos.Count, $err, @($todos | Where-Object { $_.Status -eq 'Desativado' }).Count }
+        Buttons = @(
+            @{ T = 'Pesquisar solução'; Color = $C.Border; Do = { param($g1, $row) if ($row) { Open-WebSearch ("Windows driver $($row.Nome) $($row.Problema) como resolver") } } },
+            @{ T = 'Gerenciador do Windows'; Color = $C.Border; Do = { param($g1, $row) Start-Process devmgmt.msc } })
+    }
+}
+
+# ------------------------------------------------------------------ console
+function Get-LineColor([string]$l) {
+    if ($l -match '^\s*\[!\]|\[FALHA\]|^ERRO|falhou|\bfailed\b|\bError\b') { return $C.Red }
+    if ($l -match '^\s*\[OK\]|sucesso|successfully|não encontrou nenhuma violação|did not find any integrity') { return $C.Green }
+    if ($l -match '^===|^>>>') { return $C.Cyan }
+    if ($l -match '^\s*\[AVISO\]|Reinicie|reiniciar') { return $C.Amber }
+    $C.White
+}
+$Script:LastBlank = $false
+function Write-Console([string]$text, $color = $null) {
+    foreach ($l in ($text -split "`r?`n")) {
+        $line = $l.TrimEnd()
+        if (-not $line) { if ($Script:LastBlank) { continue }; $Script:LastBlank = $true } else { $Script:LastBlank = $false }
+        $rtb.SelectionStart = $rtb.TextLength
+        $rtb.SelectionLength = 0
+        $rtb.SelectionColor = $(if ($color) { $color } else { Get-LineColor $line })
+        $rtb.AppendText($line + "`r`n")
+    }
+    $rtb.SelectionStart = $rtb.TextLength
+    $rtb.ScrollToCaret()
+}
+function Copy-Output {
+    if ($rtb.TextLength -gt 0) { [Windows.Forms.Clipboard]::SetText($rtb.Text); $statusLbl.Text = 'Resultado copiado para a área de transferência.' }
+}
+function Save-Output {
+    if ($rtb.TextLength -eq 0) { [void][Windows.Forms.MessageBox]::Show('Não há resultado na tela para salvar.', 'TM TECH'); return }
+    $dlg = New-Object Windows.Forms.SaveFileDialog
+    $dlg.Filter = 'Texto (*.txt)|*.txt'
+    $dlg.InitialDirectory = $ReportDir
+    $dlg.FileName = "$env:COMPUTERNAME-$(Get-Date -Format 'yyyyMMdd-HHmm').txt"
+    if ($dlg.ShowDialog($form) -eq 'OK') {
+        $hdr = "TM TECH $AppVersion | $env:COMPUTERNAME | logado: $($Ctx.User) | $(Get-Date -Format 'dd/MM/yyyy HH:mm')`r`n`r`n"
+        [IO.File]::WriteAllText($dlg.FileName, $hdr + $rtb.Text, [Text.Encoding]::UTF8)
+        $statusLbl.Text = "Salvo em $($dlg.FileName)"
+    }
+}
+function Save-Screenshot {
+    $bmp = New-Object Drawing.Bitmap($form.Width, $form.Height)
+    try {
+        $form.DrawToBitmap($bmp, (Rect 0 0 $form.Width $form.Height))
+        $file = Join-Path $ReportDir ("Tela-$env:COMPUTERNAME-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.png')
+        $bmp.Save($file, [Drawing.Imaging.ImageFormat]::Png)
+        Start-Process explorer.exe -ArgumentList ('/select,"{0}"' -f $file)
+    } finally { $bmp.Dispose() }
+}
+function Open-AppFile([string]$name) {
+    $arq = Join-Path $AppDir $name
+    if (Test-Path -LiteralPath $arq) { Start-Process $arq } else { [void][Windows.Forms.MessageBox]::Show("Arquivo não encontrado: $name", 'TM TECH') }
+}
+# ------------------------------------------------------------------ relatório PDF, pesquisa e IA
+function Get-PcInfoLines {
+    $idade = ''
+    if ($PcInfo.Installed) {
+        $dias = ((Get-Date) - $PcInfo.Installed).TotalDays
+        $anos = [int][Math]::Floor($dias / 365); $meses = [int][Math]::Floor(($dias % 365) / 30)
+        $idade = '{0:dd/MM/yyyy} (há {1} ano(s) e {2} mês(es))' -f $PcInfo.Installed, $anos, $meses
+    }
+    [ordered]@{
+        'Computador'        = $env:COMPUTERNAME
+        'Marca / modelo'    = ('{0} {1}' -f $PcInfo.Maker, $PcInfo.Model).Trim()
+        'Número de série'   = $PcInfo.Serial
+        'Windows'           = $OsName + $(if ($PcInfo.Build) { " (build $($PcInfo.Build))" } else { '' })
+        'Windows instalado' = $idade
+        'Processador'       = $PcInfo.Cpu
+        'Memória RAM'       = $PcInfo.Ram
+        'Usuário logado'    = $Ctx.User
+        'Técnico'           = $Ctx.Runner
+        'Data do relatório' = (Get-Date -Format 'dd/MM/yyyy HH:mm')
+    }
+}
+function ConvertTo-ReportHtml([string]$Title, [string[]]$Lines) {
+    $enc = { param($t) [Net.WebUtility]::HtmlEncode([string]$t) }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>' + (& $enc $Title) + '</title><style>')
+    [void]$sb.Append('@page{size:A4 landscape;margin:12mm}body{font-family:"Segoe UI",Arial,sans-serif;color:#0f172a;margin:0;font-size:10pt}')
+    [void]$sb.Append('.top{background:#0a1326;color:#f1f5f9;padding:16px 22px;border-radius:10px;display:flex;justify-content:space-between;align-items:center}')
+    [void]$sb.Append('.brand{font-size:20pt;font-weight:700}.brand span{color:#38bdf8}.tag{font-size:8pt;letter-spacing:3px;color:#94a3b8}')
+    [void]$sb.Append('.doc{text-align:right}.doc b{font-size:13pt;display:block}.doc small{color:#94a3b8}')
+    [void]$sb.Append('table.info{width:100%;border-collapse:collapse;margin:14px 0 6px}table.info td{padding:5px 8px;border-bottom:1px solid #e2e8f0;vertical-align:top}')
+    [void]$sb.Append('table.info td.k{color:#64748b;width:16%;white-space:nowrap}table.info td.v{font-weight:600;width:34%}')
+    [void]$sb.Append('h2{font-size:13pt;margin:14px 0 4px;color:#1d4ed8}h3{font-size:10.5pt;margin:12px 0 2px;padding:4px 8px;background:#eff6ff;border-left:4px solid #2563eb;color:#0f172a}')
+    [void]$sb.Append('pre{font-family:Consolas,monospace;font-size:8.4pt;white-space:pre-wrap;margin:4px 0;line-height:1.35}')
+    [void]$sb.Append('.ok{color:#15803d;font-weight:600}.bad{color:#b91c1c;font-weight:600}.warn{color:#b45309;font-weight:600}.note{color:#1d4ed8;font-weight:600}')
+    [void]$sb.Append('.foot{margin-top:18px;padding-top:8px;border-top:1px solid #cbd5e1;color:#64748b;font-size:8pt;display:flex;justify-content:space-between}</style></head><body>')
+    [void]$sb.Append('<div class="top"><div><div class="brand">TM TECH <span>' + $AppVersion + '</span></div><div class="tag">PREMIUM  •  CENTRAL DE SUPORTE TI</div></div>')
+    [void]$sb.Append('<div class="doc"><b>Relatório de Suporte Técnico</b><small>' + (& $enc $Title) + '</small></div></div>')
+    [void]$sb.Append('<table class="info">')
+    $pares = @((Get-PcInfoLines).GetEnumerator())
+    for ($i = 0; $i -lt $pares.Count; $i += 2) {
+        [void]$sb.Append('<tr><td class="k">' + (& $enc $pares[$i].Key) + '</td><td class="v">' + (& $enc $pares[$i].Value) + '</td>')
+        if ($i + 1 -lt $pares.Count) { [void]$sb.Append('<td class="k">' + (& $enc $pares[$i + 1].Key) + '</td><td class="v">' + (& $enc $pares[$i + 1].Value) + '</td>') }
+        [void]$sb.Append('</tr>')
+    }
+    [void]$sb.Append('</table><h2>' + (& $enc $Title) + '</h2><pre>')
+    foreach ($l in $Lines) {
+        $t = ([string]$l).TrimEnd()
+        if ($t -match '^=== (.+?) =+$') { [void]$sb.Append('</pre><h3>' + (& $enc $Matches[1]) + '</h3><pre>'); continue }
+        $cls = if ($t -match '^\s*\[OK\]') { 'ok' } elseif ($t -match '^\s*\[(FALHA|!)\]') { 'bad' } elseif ($t -match '^\s*\[AVISO\]') { 'warn' } elseif ($t -match '^>>>') { 'note' } else { '' }
+        if ($cls) { [void]$sb.Append('<span class="' + $cls + '">' + (& $enc $t) + "</span>`n") } else { [void]$sb.Append((& $enc $t) + "`n") }
+    }
+    [void]$sb.Append('</pre><div class="foot"><span>Túlio Moura  |  TI - Suporte - Infraestrutura  |  @tuliomoura7  |  (37) 99145-0502</span><span>Gerado pelo TM TECH ' + $AppVersion + ' em ' + (Get-Date -Format 'dd/MM/yyyy HH:mm') + '</span></div></body></html>')
+    $sb.ToString()
+}
+$PdfCode = @'
+$edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+if (-not $edge) { return 'sem-edge' }
+$perfil = Join-Path $env:TEMP 'TMTech-PDF'
+$uri = ([Uri]$HtmlFile).AbsoluteUri
+$argsPdf = @('--headless', '--disable-gpu', '--no-first-run', '--no-pdf-header-footer', '--print-to-pdf-no-header', ('--user-data-dir="{0}"' -f $perfil), ('--print-to-pdf="{0}"' -f $PdfFile), $uri)
+$pr = Start-Process -FilePath $edge -ArgumentList $argsPdf -WindowStyle Hidden -PassThru
+if (-not $pr.WaitForExit(60000)) { try { $pr.Kill() } catch { } }
+if (Test-Path -LiteralPath $PdfFile) { 'ok' } else { 'falhou' }
+'@
+function Export-ReportPdf([string]$Title, [string[]]$Lines) {
+    $nome = ('{0}-{1}-{2}' -f $env:COMPUTERNAME, ($Title -replace '[^\w\-]+', '_').Trim('_'), (Get-Date -Format 'yyyyMMdd-HHmm'))
+    $html = Join-Path $ReportDir ($nome + '.html')
+    $pdf = Join-Path $ReportDir ($nome + '.pdf')
+    [IO.File]::WriteAllText($html, (ConvertTo-ReportHtml $Title $Lines), [Text.Encoding]::UTF8)
+    $statusLbl.Text = 'Gerando PDF...'
+    Start-BgJob $PdfCode @{ HtmlFile = $html; PdfFile = $pdf } {
+        param($out, $st)
+        $r = [string](@($out) | Select-Object -Last 1)
+        if ($r -eq 'ok') {
+            $statusLbl.Text = "PDF salvo em $($st.Pdf)"
+            Write-Log 'Relatório PDF' 'OK' $st.Pdf
+            try { Remove-Item -LiteralPath $st.Html -Force -ErrorAction SilentlyContinue } catch { }
+            Start-Process $st.Pdf
+        } else {
+            # sem Edge: abre o relatório no navegador para "Imprimir > Salvar como PDF"
+            $statusLbl.Text = 'Abrindo relatório no navegador (Ctrl+P > Salvar como PDF).'
+            Start-Process $st.Html
+        }
+    } @{ Html = $html; Pdf = $pdf }
+}
+function Export-ConsolePdf([string]$Title = '') {
+    if ($rtb.TextLength -eq 0) { [void][Windows.Forms.MessageBox]::Show('Execute uma ferramenta antes de gerar o PDF.', 'TM TECH'); return }
+    if (-not $Title) {
+        $Title = 'Resultado'
+        $first = @($rtb.Lines | Where-Object { $_ -match '^>>> (.+?)\s+\[' } | Select-Object -First 1)
+        if ($first.Count -and $first[0] -match '^>>> (.+?)\s+\[') { $Title = $Matches[1] }
+    }
+    Export-ReportPdf $Title ([string[]]$rtb.Lines)
+}
+function Open-WebSearch([string]$q) {
+    Start-Process ('https://www.google.com/search?q=' + [Uri]::EscapeDataString($q))
+    Write-Log 'Pesquisa na internet' $q
+}
+function Get-PcSummary {
+    $l = New-Object System.Collections.ArrayList
+    foreach ($kv in (Get-PcInfoLines).GetEnumerator()) { if ($kv.Value -and $kv.Key -notin 'Técnico', 'Data do relatório', 'Número de série') { [void]$l.Add("$($kv.Key): $($kv.Value)") } }
+    if ($scoreCard.Tag.Score -ge 0) { [void]$l.Add("Nota de saúde (TM TECH): $($scoreCard.Tag.Score)/100") }
+    foreach ($k in @($Script:HealthChecks | Where-Object { $_.State -ne 'ok' })) { [void]$l.Add("- $($k.Name): $($k.Detail)") }
+    $l -join "`n"
+}
+function Open-AiHelp([string]$Problem, [string]$Extra = '') {
+    $txt = "Sou técnico de TI e preciso resolver um problema num computador Windows. Responda em português do Brasil, com causas prováveis e passos práticos em ordem.`n`nProblema: $Problem`n`nDados do computador:`n" + (Get-PcSummary)
+    if ($Extra) { $txt += "`n`nResultado da ferramenta:`n$Extra" }
+    try { [Windows.Forms.Clipboard]::SetText($txt) } catch { }
+    $q = if ($txt.Length -gt 1800) { $txt.Substring(0, 1800) } else { $txt }
+    Start-Process ('https://claude.ai/new?q=' + [Uri]::EscapeDataString($q))
+    $statusLbl.Text = 'Pergunta aberta no Claude (também copiada para a área de transferência).'
+    Write-Log 'Perguntar à IA' $Problem
+}
+function Get-ConsoleProblem {
+    if ($rtb.SelectedText.Trim()) { return $rtb.SelectedText.Trim() }
+    foreach ($l in $rtb.Lines) { if ($l -match '^\s*\[(!|FALHA|AVISO)\]\s*(.+)$') { return $Matches[2].Trim() } }
+    ''
+}
+function Search-ConsoleError {
+    $p = Get-ConsoleProblem
+    if (-not $p) { [void][Windows.Forms.MessageBox]::Show('Selecione no console o texto do erro (ou rode uma ferramenta que mostrou [FALHA]/[AVISO]) e clique de novo.', 'Pesquisar erro'); return }
+    Open-WebSearch ('Windows ' + $p + ' como resolver')
+}
+function Ask-AiConsole {
+    if ($rtb.TextLength -eq 0) { Show-Section 'assistente'; return }
+    $p = Get-ConsoleProblem
+    if (-not $p) { $p = 'Analise o resultado abaixo e diga se há algum problema e como resolver.' }
+    $txt = $rtb.Text
+    if ($txt.Length -gt 1100) { $txt = $txt.Substring($txt.Length - 1100) }
+    Open-AiHelp $p $txt
+}
+
+function Show-PickDialog([string]$Title, [string]$Label, [string[]]$Items) {
+    if (-not $Items -or $Items.Count -eq 0) { [void][Windows.Forms.MessageBox]::Show('Nenhum item disponível.', $Title); return $null }
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = $Title
+    $dlg.FormBorderStyle = 'FixedDialog'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.ClientSize = [Drawing.Size]::new((px 480), (px 150))
+    $dlg.BackColor = $C.Side; $dlg.ForeColor = $C.White; $dlg.Font = $F.Label
+    $lb = New-Object Windows.Forms.Label; $lb.Text = $Label; $lb.Location = [Drawing.Point]::new((px 16), (px 14)); $lb.Size = [Drawing.Size]::new((px 450), (px 40))
+    $cb = New-Object Windows.Forms.ComboBox; $cb.DropDownStyle = 'DropDownList'; $cb.Location = [Drawing.Point]::new((px 16), (px 58)); $cb.Width = px 448
+    foreach ($it in $Items) { [void]$cb.Items.Add($it) }
+    $cb.SelectedIndex = 0
+    $ok = New-Object Windows.Forms.Button; $ok.Text = 'OK'; $ok.DialogResult = 'OK'; $ok.FlatStyle = 'Flat'; $ok.BackColor = $C.Accent; $ok.Location = [Drawing.Point]::new((px 276), (px 104)); $ok.Size = [Drawing.Size]::new((px 90), (px 32))
+    $no = New-Object Windows.Forms.Button; $no.Text = 'Cancelar'; $no.DialogResult = 'Cancel'; $no.FlatStyle = 'Flat'; $no.BackColor = $C.Border; $no.Location = [Drawing.Point]::new((px 374), (px 104)); $no.Size = [Drawing.Size]::new((px 90), (px 32))
+    $dlg.Controls.AddRange(@($lb, $cb, $ok, $no))
+    $dlg.AcceptButton = $ok; $dlg.CancelButton = $no
+    $v = $null
+    if ($dlg.ShowDialog($form) -eq 'OK' -and $cb.SelectedItem) { $v = [string]$cb.SelectedItem }
+    $dlg.Dispose()
+    $v
+}
+function Show-About {
+    $rtb.Clear()
+    Write-Console "=== TM TECH $AppVersion PREMIUM - CENTRAL DE SUPORTE TI ==="
+    Write-Console 'Automação, diagnóstico e manutenção para o seu ambiente de TI.' $C.White
+    Write-Console ''
+    Write-Console ('{0,-26}: {1}' -f 'Desenvolvido por', 'Túlio Moura - TI | Suporte | Infraestrutura') $C.White
+    Write-Console ('{0,-26}: {1}' -f 'Instagram', '@tuliomoura7') $C.White
+    Write-Console ('{0,-26}: {1}' -f 'WhatsApp', '(37) 99145-0502') $C.White
+    Write-Console ''
+    Write-Console '=== ESTA MÁQUINA ==='
+    Write-Console ('{0,-26}: {1}' -f 'Computador', $env:COMPUTERNAME) $C.White
+    Write-Console ('{0,-26}: {1}' -f 'Windows', $OsName) $C.White
+    Write-Console ('{0,-26}: {1}' -f 'Usuário logado', $Ctx.User) $C.White
+    Write-Console ('{0,-26}: {1}' -f 'Perfil usado nas limpezas', $Ctx.Profile) $C.White
+    Write-Console ('{0,-26}: {1}' -f 'Painel executado por', "$($Ctx.Runner) (admin: $IsAdmin)") $C.White
+    Write-Console ('{0,-26}: {1}' -f 'Pasta de dados e log', $DataDir) $C.White
+    Write-Console ''
+    Write-Console ('{0,-26}: {1}' -f 'Modo', $(if ($IsAdmin) { 'Técnico (administrador)' } else { 'Consulta (usuário comum)' })) $C.White
+    Write-Console ''
+    Write-Console '>>> Use somente em computadores que você administra. Ações que alteram o sistema pedem confirmação e ficam no histórico.'
+}
+
+# ------------------------------------------------------------------ execução em segundo plano
+$Script:Run = $null
+function Set-Busy([bool]$busy) {
+    if ($busy) { $animTimer.Start() } else { $animTimer.Stop() }
+    $busyBar.Invalidate()
+    $btnCancel.Enabled = $busy
+    $form.Cursor = $(if ($busy) { [Windows.Forms.Cursors]::AppStarting } else { [Windows.Forms.Cursors]::Default })
+}
+function Restart-Elevated {
+    if ($Script:Run) { [void][Windows.Forms.MessageBox]::Show('Aguarde a tarefa atual terminar ou cancele.', 'TM TECH'); return }
+    try {
+        Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList $LaunchArgs
+        $form.Close()
+    } catch { [void][Windows.Forms.MessageBox]::Show('A elevação foi cancelada.', 'TM TECH') }
+}
+function Invoke-Task($task, [bool]$Recheck = $false) {
+    if ($task.Ui) {
+        try { & $task.Code; Write-Log $task.Name 'Aberto' } catch { [void][Windows.Forms.MessageBox]::Show("Não foi possível abrir: $($_.Exception.Message)", 'TM TECH', 'OK', 'Warning') }
+        return
+    }
+    if ($Script:Run) { [void][Windows.Forms.MessageBox]::Show("Já existe uma tarefa em execução: $($Script:Run.Name).`nAguarde ou clique em Cancelar.", 'TM TECH'); return }
+    if ($task.Admin -and -not $IsAdmin) {
+        $r = [Windows.Forms.MessageBox]::Show("'$($task.Name)' exige administrador.`n`nReabrir o TM TECH como administrador agora?", 'Requer administrador', 'YesNo', 'Information')
+        if ($r -eq 'Yes') { Restart-Elevated }
+        return
+    }
+    if ($task.Confirm) {
+        $r = [Windows.Forms.MessageBox]::Show("$($task.Name)`n`n$($task.Desc)`n`nUsuário logado: $($Ctx.User)`n`nDeseja continuar?", 'Confirmação', 'YesNo', 'Warning')
+        if ($r -ne 'Yes') { return }
+    }
+    $inputValue = $null
+    if ($task.Ask) { $inputValue = & $task.Ask; if ($null -eq $inputValue) { return } }
+
+    $rtb.Clear()
+    $Script:LastBlank = $false
+    Write-Console ('>>> ' + $task.Name + '   [' + (Get-Date -Format 'dd/MM/yyyy HH:mm:ss') + ']')
+    Write-Console ''
+
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $rs.SessionStateProxy.SetVariable('P', $Ctx.Profile)
+    $rs.SessionStateProxy.SetVariable('U', $Ctx.User)
+    $rs.SessionStateProxy.SetVariable('D', $DataDir)
+    $rs.SessionStateProxy.SetVariable('In', $inputValue)
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($Shared + "`n" + $Prelude + "`n& {`n" + $task.Code.ToString() + $Suffix)
+    $inCol = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
+    $inCol.Complete()
+    $outCol = New-Object 'System.Management.Automation.PSDataCollection[psobject]'
+    $handle = $ps.BeginInvoke($inCol, $outCol)
+    $Script:Run = [pscustomobject]@{ Name = $task.Name; PS = $ps; RS = $rs; Handle = $handle; Out = $outCol; Watch = [Diagnostics.Stopwatch]::StartNew(); Cancelled = $false; Recheck = $Recheck; Pdf = $task.Pdf }
+    Set-Busy $true
+    $statusLbl.Text = "Executando: $($task.Name) ..."
+    $runTimer.Start()
+}
+function Complete-Task {
+    $run = $Script:Run
+    $runTimer.Stop()
+    foreach ($o in $run.Out.ReadAll()) { Write-Console ([string]$o) }
+    $status = 'Concluído'
+    try { [void]$run.PS.EndInvoke($run.Handle) } catch { if (-not $run.Cancelled) { $ex = $_.Exception; if ($ex.InnerException) { $ex = $ex.InnerException }; Write-Console ('[!] ' + $ex.Message); $status = 'Erro' } }
+    foreach ($er in $run.PS.Streams.Error) { Write-Console ('[!] ' + $er.Exception.Message) }
+    if ($run.Cancelled) { $status = 'Cancelado' }
+    $secs = [Math]::Round($run.Watch.Elapsed.TotalSeconds, 1)
+    Write-Console ''
+    Write-Console ('>>> ' + $status + ' em ' + $secs + ' s')
+    try { $run.PS.Dispose(); $run.RS.Dispose() } catch { }
+    Write-Log $run.Name $status "($secs s)"
+    $statusLbl.Text = "$status : $($run.Name) ($secs s)"
+    $Script:Run = $null
+    Set-Busy $false
+    if ($run.Pdf -and $status -eq 'Concluído') { Export-ConsolePdf $run.Name }
+    if ($run.Recheck -and -not $run.Cancelled) { Start-HealthCheck }
+}
+function Stop-CurrentTask {
+    $run = $Script:Run
+    if (-not $run) { return }
+    $run.Cancelled = $true
+    $statusLbl.Text = "Cancelando: $($run.Name) ..."
+    $tools = 'sfc.exe', 'dism.exe', 'dismhost.exe', 'chkdsk.exe', 'ping.exe', 'cscript.exe', 'pnputil.exe', 'netsh.exe', 'ipconfig.exe', 'powercfg.exe', 'dsregcmd.exe', 'route.exe'
+    try {
+        # procura os programas abertos pela tarefa (filhos e netos deste painel)
+        $all = @(Get-CimInstance Win32_Process)
+        $seen = @{ ([int]$PID) = $true }
+        $queue = New-Object System.Collections.Queue
+        $queue.Enqueue([int]$PID)
+        while ($queue.Count -gt 0) {
+            $pai = $queue.Dequeue()
+            foreach ($pr in $all) {
+                $id = [int]$pr.ProcessId
+                if ([int]$pr.ParentProcessId -eq $pai -and -not $seen.ContainsKey($id)) {
+                    $seen[$id] = $true
+                    $queue.Enqueue($id)
+                    if ($tools -contains $pr.Name.ToLower()) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+                }
+            }
+        }
+    } catch { }
+    try { [void]$run.PS.BeginStop($null, $null) } catch { }
+    if ($run.Name -match 'SFC') { Write-Console '[AVISO] O SFC continua rodando no serviço do Windows (TrustedInstaller) até terminar. Isso é normal e seguro.' }
+}
+$runTimer = New-Object Windows.Forms.Timer
+$runTimer.Interval = 250
+$runTimer.Add_Tick({
+    $run = $Script:Run
+    if (-not $run) { $runTimer.Stop(); return }
+    $lines = $run.Out.ReadAll()
+    if ($lines.Count) { $rtb.SuspendLayout(); foreach ($o in $lines) { Write-Console ([string]$o) }; $rtb.ResumeLayout() }
+    if (-not $run.Cancelled) { $statusLbl.Text = ('Executando: {0} ...  {1:mm\:ss}' -f $run.Name, $run.Watch.Elapsed) }
+    if ($run.Handle.IsCompleted) { Complete-Task }
+})
+
+# ------------------------------------------------------------------ trabalhos em segundo plano (sem travar a janela)
+$Script:BgJobs = New-Object System.Collections.ArrayList
+$bgTimer = New-Object Windows.Forms.Timer
+$bgTimer.Interval = 200
+$bgTimer.Add_Tick({
+    foreach ($job in @($Script:BgJobs)) {
+        if (-not $job.Handle.IsCompleted) { continue }
+        [void]$Script:BgJobs.Remove($job)
+        $out = $null
+        try { $out = $job.PS.EndInvoke($job.Handle) } catch { }
+        try { $job.PS.Dispose() } catch { }
+        if ($job.OwnRS) { try { $job.RS.Dispose() } catch { } }
+        try { & $job.OnDone $out $job.State } catch { try { Write-Log 'Erro interno (segundo plano)' $_.Exception.Message } catch { } }
+    }
+    if ($Script:BgJobs.Count -eq 0) { $bgTimer.Stop() }
+})
+function Start-BgJob([string]$Code, [hashtable]$Vars, [scriptblock]$OnDone, $State = $null, $Runspace = $null) {
+    $own = $false
+    $rs = $Runspace
+    $body = $Code
+    if (-not $rs) {
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.Open()
+        $own = $true
+        $body = $Shared + "`n" + $Prelude + "`n" + $Code
+    }
+    $rs.SessionStateProxy.SetVariable('P', $Ctx.Profile)
+    $rs.SessionStateProxy.SetVariable('U', $Ctx.User)
+    $rs.SessionStateProxy.SetVariable('D', $DataDir)
+    if ($Vars) { foreach ($key in $Vars.Keys) { $rs.SessionStateProxy.SetVariable($key, $Vars[$key]) } }
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($body)
+    $job = [pscustomobject]@{ PS = $ps; RS = $rs; OwnRS = $own; Handle = $ps.BeginInvoke(); OnDone = $OnDone; State = $State }
+    [void]$Script:BgJobs.Add($job)
+    if (-not $bgTimer.Enabled) { $bgTimer.Start() }
+}
+
+# ------------------------------------------------------------------ teste de conexão TCP
+function Show-TcpDialog {
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = 'Teste de Conectividade (TCP)'
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.ClientSize = [Drawing.Size]::new((px 560), (px 340))
+    $dlg.BackColor = $C.Side
+    $dlg.ForeColor = $C.White
+    $dlg.Font = $F.Label
+    try { $dlg.Icon = $form.Icon } catch { }
+
+    $lblS = New-Object Windows.Forms.Label; $lblS.Text = 'Servidores salvos:'; $lblS.Location = [Drawing.Point]::new((px 20), (px 22)); $lblS.AutoSize = $true
+    $cbSaved = New-Object Windows.Forms.ComboBox; $cbSaved.DropDownStyle = 'DropDownList'; $cbSaved.Location = [Drawing.Point]::new((px 160), (px 18)); $cbSaved.Width = px 380
+    $lblH = New-Object Windows.Forms.Label; $lblH.Text = 'IP / Servidor:'; $lblH.Location = [Drawing.Point]::new((px 20), (px 64)); $lblH.AutoSize = $true
+    $txtHost = New-Object Windows.Forms.TextBox; $txtHost.Location = [Drawing.Point]::new((px 160), (px 60)); $txtHost.Width = px 250
+    $lblP = New-Object Windows.Forms.Label; $lblP.Text = 'Porta:'; $lblP.Location = [Drawing.Point]::new((px 20), (px 104)); $lblP.AutoSize = $true
+    $cbPort = New-Object Windows.Forms.ComboBox; $cbPort.DropDownStyle = 'DropDown'; $cbPort.Location = [Drawing.Point]::new((px 160), (px 100)); $cbPort.Width = px 250
+    foreach ($pt in '1433 - SQL Server', '1521 - Oracle (ERP)', '3306 - MySQL', '5432 - PostgreSQL', '3389 - Área de Trabalho Remota', '445 - Pasta compartilhada (SMB)', '443 - HTTPS', '80 - HTTP', '9100 - Impressora (RAW)', '8080 - Web / API') { [void]$cbPort.Items.Add($pt) }
+    $cbPort.Text = '1433 - SQL Server'
+
+    $btnTest = New-Object Windows.Forms.Button; $btnTest.Text = 'Testar'; $btnTest.FlatStyle = 'Flat'; $btnTest.FlatAppearance.BorderSize = 0
+    $btnTest.BackColor = $C.Accent; $btnTest.ForeColor = $C.White; $btnTest.Font = $F.ToolName
+    $btnTest.Location = [Drawing.Point]::new((px 425), (px 59)); $btnTest.Size = [Drawing.Size]::new((px 115), (px 66))
+    $btnSave = New-Object Windows.Forms.Button; $btnSave.Text = 'Salvar na lista'; $btnSave.FlatStyle = 'Flat'; $btnSave.FlatAppearance.BorderColor = $C.Border
+    $btnSave.ForeColor = $C.White; $btnSave.Font = $F.ToolDesc; $btnSave.Location = [Drawing.Point]::new((px 425), (px 132)); $btnSave.Size = [Drawing.Size]::new((px 115), (px 28))
+
+    $result = New-Object Windows.Forms.Panel
+    $result.Location = [Drawing.Point]::new((px 20), (px 172)); $result.Size = [Drawing.Size]::new((px 520), (px 150))
+    $result.Tag = @{ State = 'none'; Title = 'Informe o servidor e a porta e clique em Testar.'; Msg = 'Ex.: servidor SQL na porta 1433 ou Oracle do ERP na porta 1521. O teste não acessa dados, só verifica a comunicação.' }
+    Set-DoubleBuffer $result
+    $result.Add_Paint({
+        param($s, $e)
+        $g = $e.Graphics; $t = $s.Tag
+        $g.Clear($C.Side)
+        switch ($t.State) {
+            'ok'   { $fill = [Drawing.Color]::FromArgb(14, 60, 40); $bd = $C.Green; $glyph = G 0xE930; $gc = $C.Green }
+            'fail' { $fill = [Drawing.Color]::FromArgb(70, 20, 24); $bd = $C.Red; $glyph = G 0xEA39; $gc = $C.Red }
+            'run'  { $fill = $C.Card; $bd = $C.Cyan; $glyph = G 0xE895; $gc = $C.Cyan }
+            default { $fill = $C.Card; $bd = $C.Border; $glyph = G 0xE946; $gc = $C.Cyan }
+        }
+        Draw-Box $g (Rect 1 1 ($s.Width - 3) ($s.Height - 3)) $fill $bd (px 10)
+        Draw-Text $g $glyph $F.TileIcon (Rect (px 10) (px 14) (px 50) (px 50)) $gc $TF_C
+        Draw-Text $g $t.Title $F.ToolName (Rect (px 66) (px 16) ($s.Width - (px 80)) (px 44)) $C.White $TF_WRAP
+        Draw-Text $g $t.Msg $F.ToolDesc (Rect (px 66) (px 62) ($s.Width - (px 80)) ($s.Height - (px 70))) $C.White $TF_WRAP
+    })
+
+    $dlg.Controls.AddRange(@($lblS, $cbSaved, $lblH, $txtHost, $lblP, $cbPort, $btnTest, $btnSave, $result))
+    $dlg.AcceptButton = $btnTest
+
+    $Script:SavedServers = @(Get-ServerList $ServersFile)
+    foreach ($sv in $Script:SavedServers) { [void]$cbSaved.Items.Add(('{0}  ({1}:{2})' -f $sv.Name, $sv.Host, $sv.Port)) }
+    $cbSaved.Add_SelectedIndexChanged({
+        $sv = $Script:SavedServers[$cbSaved.SelectedIndex]
+        if ($sv) {
+            $txtHost.Text = $sv.Host
+            $match = $null; foreach ($it in $cbPort.Items) { if ($it -like "$($sv.Port) -*") { $match = $it } }
+            $cbPort.Text = $(if ($match) { $match } else { [string]$sv.Port })
+        }
+    })
+
+    $btnTest.Add_Click({
+        $h = $txtHost.Text.Trim()
+        if ($h -notmatch '^[a-zA-Z0-9._:\-]+$') { [void][Windows.Forms.MessageBox]::Show('Informe um IP ou nome de servidor válido.', 'Teste TCP'); return }
+        if ($cbPort.Text -notmatch '^\s*(\d{1,5})') { [void][Windows.Forms.MessageBox]::Show('Informe uma porta válida (1 a 65535).', 'Teste TCP'); return }
+        $port = [int]$Matches[1]
+        if ($port -lt 1 -or $port -gt 65535) { [void][Windows.Forms.MessageBox]::Show('Porta fora do intervalo 1 a 65535.', 'Teste TCP'); return }
+        $btnTest.Enabled = $false
+        $result.Tag = @{ State = 'run'; Title = "Testando $h na porta $port ..."; Msg = 'Aguarde alguns segundos. A janela continua respondendo.' }
+        $result.Invalidate()
+        # o teste roda em segundo plano: a janela não congela enquanto espera o servidor
+        Start-BgJob 'Test-Tcp $TcpHost $TcpPort 3000' @{ TcpHost = $h; TcpPort = $port } {
+            param($out, $st)
+            if ($st.Dlg.IsDisposed) { return }
+            $st.Btn.Enabled = $true
+            $t = @($out) | Select-Object -First 1
+            if (-not $t) { $st.Result.Tag = @{ State = 'fail'; Title = 'Falha no teste'; Msg = 'Não foi possível executar o teste.' }; $st.Result.Invalidate(); return }
+            if ($t.Ok) { $st.Result.Tag = @{ State = 'ok'; Title = 'Conexão realizada com sucesso!'; Msg = $t.Msg + "`nIP: $($t.Ip)" } }
+            else {
+                $titulo = switch ($t.Kind) { 'dns' { 'Nome não encontrado (DNS)' } 'refused' { 'Porta fechada no servidor' } 'timeout' { 'Sem resposta na porta' } default { 'Falha na conexão' } }
+                $st.Result.Tag = @{ State = 'fail'; Title = $titulo; Msg = $t.Msg }
+            }
+            $st.Result.Invalidate()
+            Write-Log ('Teste TCP {0}:{1}' -f $st.TcpHost, $st.TcpPort) $(if ($t.Ok) { 'OK' } else { 'FALHA' }) $t.Msg
+        } @{ Dlg = $dlg; Btn = $btnTest; Result = $result; TcpHost = $h; TcpPort = $port }
+    })
+    $btnSave.Add_Click({
+        $h = $txtHost.Text.Trim()
+        if ($h -notmatch '^[a-zA-Z0-9._:\-]+$' -or $cbPort.Text -notmatch '^\s*(\d{1,5})') { [void][Windows.Forms.MessageBox]::Show('Preencha servidor e porta antes de salvar.', 'TM TECH'); return }
+        $port = $Matches[1]
+        $nome = [Microsoft.VisualBasic.Interaction]::InputBox('Nome para este servidor (ex.: SQL Produção, Oracle WinThor)', 'Salvar servidor', $h)
+        if (-not $nome) { return }
+        $nome = $nome -replace ';', ','
+        [IO.File]::AppendAllText($ServersFile, ('{0};{1};{2}' -f $nome, $h, $port) + [Environment]::NewLine, [Text.Encoding]::UTF8)
+        $Script:SavedServers = @(Get-ServerList $ServersFile)
+        [void]$cbSaved.Items.Add(('{0}  ({1}:{2})' -f $nome, $h, $port))
+        [void][Windows.Forms.MessageBox]::Show('Servidor salvo na lista.', 'TM TECH')
+    })
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+# ------------------------------------------------------------------ eventos da janela
+$metricTimer = New-Object Windows.Forms.Timer
+$metricTimer.Interval = 5000
+$metricTimer.Add_Tick({ Start-MetricsUpdate })
+
+$form.Add_Shown({
+    try { [void][TMTech.Native]::ShowWindow([TMTech.Native]::GetConsoleWindow(), 0) } catch { }
+    $form.Refresh()
+    Start-MetricsUpdate
+    $metricTimer.Start()
+    Start-HealthCheck
+    Write-Log 'Painel aberto' "v$AppVersion"
+})
+$form.Add_KeyDown({
+    param($s, $e)
+    if ($e.KeyCode -eq 'F5') { Start-MetricsUpdate; Start-HealthCheck }
+    if ($e.KeyCode -eq 'Escape' -and $Script:CurrentSection -ne 'inicio') { Show-Section 'inicio' }
+})
+$form.Add_FormClosing({
+    param($s, $e)
+    if ($Script:Run) {
+        $r = [Windows.Forms.MessageBox]::Show("A tarefa '$($Script:Run.Name)' ainda está em execução.`nCancelar e sair?", 'TM TECH', 'YesNo', 'Warning')
+        if ($r -ne 'Yes') { $e.Cancel = $true; return }
+        Stop-CurrentTask
+    }
+    $metricTimer.Stop()
+    $runTimer.Stop()
+    $bgTimer.Stop()
+})
+
+try {
+    [void]$form.ShowDialog()
+} catch {
+    $msg = "Erro inesperado no TM TECH:`n$($_.Exception.Message)`n`n$($_.ScriptStackTrace)"
+    try { [IO.File]::AppendAllText((Join-Path $DataDir 'erro.log'), (Get-Date -Format s) + ' ' + $msg + [Environment]::NewLine, [Text.Encoding]::UTF8) } catch { }
+    [void][Windows.Forms.MessageBox]::Show($msg, 'TM TECH', 'OK', 'Error')
+} finally {
+    try { $metricTimer.Stop(); $bgTimer.Stop() } catch { }
+    Exit-AppMutex
+    $form.Dispose()
+}
