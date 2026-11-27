@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 <#
-    TM TECH 2.8 PREMIUM - Central de Suporte TI
+    TM TECH 2.9 PREMIUM - Central de Suporte TI
     Túlio Moura | TI - Suporte - Infraestrutura | @tuliomoura7 | (37) 99145-0502
 
     Windows 10/11 - Windows PowerShell 5.1 - Windows Forms
@@ -10,7 +10,7 @@
 param([switch]$Admin, [switch]$Normal, [switch]$Elevated, [switch]$Restart)
 
 $ErrorActionPreference = 'Stop'
-$AppVersion = '2.8'
+$AppVersion = '2.9'
 $AppDir = $PSScriptRoot
 
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -1564,6 +1564,7 @@ T 'relatorios' 'Relatório de atendimentos do mês (PDF)' 'Quantidade, tempo gas
 T 'relatorios' 'Pasta dos atendimentos' 'Escolha onde salvar os atendimentos (ex.: OneDrive ou servidor, para juntar vários PCs).' 'U' { Set-AtendFolder }
 
 # ---- Atualização
+T 'sobre' 'Gerar instalador para usuários (.exe)' 'Cria o Instalar-TM-TECH.exe na Área de Trabalho para enviar aos usuários: dois cliques e está instalado.' 'U' { New-InstallerExe }
 T 'sobre' 'Verificar atualizações' 'Procura uma versão nova do TM TECH no GitHub (TulioMoura07/tm-tech) e instala com um clique.' 'U' { Start-UpdateCheck $true }
 T 'sobre' 'Voltar para a versão anterior' 'Se uma atualização der problema, restaura a versão guardada antes dela.' 'U' { Restore-PreviousVersion }
 
@@ -2228,7 +2229,7 @@ function Update-HealthUI($checks) {
     $t.Score = Get-HealthScore $lista
     $t.Bad = @($lista | Where-Object { $_.State -eq 'bad' }).Count
     $t.Warn = @($lista | Where-Object { $_.State -eq 'warn' }).Count
-    $t.Label = if ($t.Score -ge 85) { 'Excelente' } elseif ($t.Score -ge 70) { 'Bom' } elseif ($t.Score -ge 50) { 'Precisa de atenção' } else { 'Crítico' }
+    $t.Label = if ($t.Score -ge 85) { 'Excelente' } elseif ($t.Score -ge 70) { 'Bom' } elseif ($t.Score -ge 50) { 'Atenção' } else { 'Crítico' }
     $t.Time = Get-Date -Format 'HH:mm'
     $scoreCard.Invalidate()
     $alertsFlow.SuspendLayout()
@@ -2427,22 +2428,22 @@ foreach ($sec in $Sections) {
     $nav.Controls.Add($nb)
 }
 
-$ToolCardH = px 70
+$ToolCardH = px 82
 function Get-ToolColumns {
     $avail = $toolsFlow.ClientSize.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - (px 4)
-    [Math]::Max(1, [int][Math]::Floor($avail / (px 262)))
+    [Math]::Max(1, [int][Math]::Floor($avail / (px 330)))
 }
 function Update-ToolLayout {
     $cards = @($toolsFlow.Controls)
     if (-not $cards.Count) { return }
     $avail = $toolsFlow.ClientSize.Width - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - (px 4)
     $cols = Get-ToolColumns
-    $w = [Math]::Min((px 420), [int][Math]::Floor($avail / $cols) - (px 8))
+    $w = [Math]::Min((px 520), [int][Math]::Floor($avail / $cols) - (px 8))
     foreach ($cd in $cards) { if ($cd.Width -ne $w) { $cd.Width = $w } }
     # ajusta a divisória para mostrar todas as ferramentas sem rolar (até 62% da altura)
     $rows = [Math]::Ceiling($cards.Count / $cols)
     $need = $rows * ($ToolCardH + (px 8)) + (px 6)
-    $dist = [Math]::Max((px 90), [Math]::Min($need, [int]($split.Height * 0.62)))
+    $dist = [Math]::Max((px 90), [Math]::Min($need, [int]($split.Height * 0.66)))
     try { if ([Math]::Abs($split.SplitterDistance - $dist) -gt 2) { $split.SplitterDistance = $dist } } catch { }
 }
 $toolsFlow.Add_Resize({ Update-ToolLayout })
@@ -2564,8 +2565,8 @@ function Add-AssistGroup([string]$Title, [string]$Tip, [string[]]$Steps) {
     Set-DoubleBuffer $hd
     $hd.Add_Paint($groupPaint)
     $assistResults.Controls.Add($hd)
-    $cols = [Math]::Max(1, [int][Math]::Floor($w / (px 262)))
-    $cw = [Math]::Min((px 420), [int][Math]::Floor($w / $cols) - (px 8))
+    $cols = [Math]::Max(1, [int][Math]::Floor($w / (px 330)))
+    $cw = [Math]::Min((px 520), [int][Math]::Floor($w / $cols) - (px 8))
     $ultimo = $null
     foreach ($nome in $Steps) {
         $task = $Tasks | Where-Object { $_.Name -eq $nome } | Select-Object -First 1
@@ -2645,13 +2646,19 @@ function Update-Grid {
     if (-not $gw -or $gw.Busy -or $gw.Form.IsDisposed) { return }
     $gw.Busy = $true
     if (-not @($gw.Rows).Count) { $gw.StatusLbl.Text = 'Carregando...' }
+    if ($gw.Cfg.KeepRS -and -not $gw.RS) {
+        if (-not $Script:GridRS) { $Script:GridRS = @{} }
+        if (-not $Script:GridRS[$gw.Cfg.Title]) { try { $r0 = [runspacefactory]::CreateRunspace(); $r0.Open(); $Script:GridRS[$gw.Cfg.Title] = $r0 } catch { } }
+        $gw.RS = $Script:GridRS[$gw.Cfg.Title]
+    }
+    if ($gw.RS -and "$($gw.RS.RunspaceAvailability)" -ne 'Available') { $gw.Busy = $false; return }
     Start-BgJob $gw.Cfg.Code @{} {
         param($out, $st)
         $st.Busy = $false
         if ($st.Form.IsDisposed) { return }
         $st.Rows = @($out | Where-Object { $_ -and $_.PSObject.Properties[$st.Cfg.Key] })
         Fill-Grid $st
-    } $gw
+    } $gw $gw.RS
 }
 function Export-GridPdf($gw) {
     $itens = @($gw.Lv.Items | ForEach-Object { $_.Tag })
@@ -2773,6 +2780,9 @@ function Show-GridWindow([hashtable]$Cfg) {
 }
 
 $ProcCode = @'
+if (-not $global:ProcInfoCache) { $global:ProcInfoCache = @{} }
+$caminhos = @{}
+try { foreach ($w in @(Get-CimInstance Win32_Process -Property ProcessId, ExecutablePath -ErrorAction Stop)) { if ($w.ExecutablePath) { $caminhos[[int]$w.ProcessId] = $w.ExecutablePath } } } catch { }
 $antes = @{}
 foreach ($pr in Get-Process) { try { $antes[$pr.Id] = $pr.TotalProcessorTime.TotalMilliseconds } catch { } }
 Start-Sleep -Milliseconds 900
@@ -2781,13 +2791,20 @@ foreach ($pr in Get-Process) {
     if ($pr.Id -eq 0) { continue }
     $cpu = 0.0
     try { if ($antes.ContainsKey($pr.Id)) { $cpu = [Math]::Min(100, [Math]::Round(($pr.TotalProcessorTime.TotalMilliseconds - $antes[$pr.Id]) / 9 / $cores, 1)) } } catch { }
-    $caminho = ''; $desc = ''; $emp = ''; $ver = ''; $ini = ''
-    try { $caminho = [string]$pr.Path } catch { }
-    try { $desc = [string]$pr.Description } catch { }
-    try { $emp = [string]$pr.Company } catch { }
-    try { $ver = [string]$pr.FileVersion } catch { }
+    $caminho = [string]$caminhos[[int]$pr.Id]
+    $info = $null
+    if ($caminho) {
+        $info = $global:ProcInfoCache[$caminho]
+        if (-not $info) {
+            $info = @{ Desc = ''; Comp = ''; Ver = '' }
+            try { $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($caminho); $info = @{ Desc = [string]$vi.FileDescription; Comp = [string]$vi.CompanyName; Ver = [string]$vi.FileVersion } } catch { }
+            $global:ProcInfoCache[$caminho] = $info
+        }
+    }
+    $ini = ''
     try { $ini = $pr.StartTime.ToString('dd/MM HH:mm') } catch { }
-    [pscustomobject]@{ Name = $pr.ProcessName; Id = $pr.Id; Cpu = [double]$cpu; Mem = [Math]::Round($pr.WorkingSet64 / 1MB, 1); Desc = $desc; Company = $emp; Version = $ver; Start = $ini; Path = $caminho }
+    [pscustomobject]@{ Name = $pr.ProcessName; Id = $pr.Id; Cpu = [double]$cpu; Mem = [Math]::Round($pr.WorkingSet64 / 1MB, 1)
+        Desc = $(if ($info) { $info.Desc } else { '' }); Company = $(if ($info) { $info.Comp } else { '' }); Version = $(if ($info) { $info.Ver } else { '' }); Start = $ini; Path = $caminho }
 }
 '@
 function Stop-GridProcess($row) {
@@ -2801,13 +2818,13 @@ function Stop-GridProcess($row) {
 }
 function Show-ProcessManager {
     Show-GridWindow @{
-        Title = 'Gerenciador de processos'; Key = 'Id'; Code = $ProcCode; Interval = 4000; SortProp = 'Cpu'; SortDesc = $true
+        Title = 'Gerenciador de processos'; Key = 'Id'; Code = $ProcCode; Interval = 5000; SortProp = 'Cpu'; SortDesc = $true; KeepRS = $true
         Cols = @(
             @{ T = 'Processo'; P = 'Name'; W = 160 }, @{ T = 'PID'; P = 'Id'; W = 64; N = $true }, @{ T = 'CPU %'; P = 'Cpu'; W = 64; N = $true; Fmt = '{0:N1}' },
             @{ T = 'Memória (MB)'; P = 'Mem'; W = 96; N = $true; Fmt = '{0:N0}' }, @{ T = 'Descrição'; P = 'Desc'; W = 220 }, @{ T = 'Fabricante'; P = 'Company'; W = 170 },
             @{ T = 'Versão'; P = 'Version'; W = 110 }, @{ T = 'Iniciado'; P = 'Start'; W = 86 }, @{ T = 'Caminho'; P = 'Path'; W = 360 })
         Color = { param($r) if ($r.Cpu -ge 40) { $C.Red } elseif ($r.Cpu -ge 10 -or $r.Mem -ge 1000) { $C.Amber } else { $null } }
-        Status = { param($todos) '{0} processos   •   CPU em uso: {1:N0}%   •   memória dos processos: {2:N1} GB   •   atualiza a cada 4 s   •   clique no título da coluna para ordenar' -f $todos.Count, [Math]::Min(100, [double]($todos | Measure-Object Cpu -Sum).Sum), ([double]($todos | Measure-Object Mem -Sum).Sum / 1024) }
+        Status = { param($todos) '{0} processos   •   CPU em uso: {1:N0}%   •   memória dos processos: {2:N1} GB   •   atualiza a cada 5 s   •   clique no título da coluna para ordenar' -f $todos.Count, [Math]::Min(100, [double]($todos | Measure-Object Cpu -Sum).Sum), ([double]($todos | Measure-Object Mem -Sum).Sum / 1024) }
         Buttons = @(
             @{ T = 'Finalizar processo'; Color = $C.Red; Do = { param($g1, $row) Stop-GridProcess $row } },
             @{ T = 'Abrir local do arquivo'; Color = $C.Border; Do = { param($g1, $row) if ($row -and $row.Path) { Start-Process explorer.exe -ArgumentList ('/select,"{0}"' -f $row.Path) } } },
@@ -3672,6 +3689,12 @@ function Show-NetworkMap {
 
 # ------------------------------------------------------------------ assistente de limpeza e janelas de aviso
 $Novidades = [ordered]@{
+    '2.9' = @(
+        'Cards das ferramentas em 3 colunas: título e descrição aparecem inteiros.',
+        'Nota de saúde com rótulos curtos (Excelente, Bom, Atenção, Crítico).',
+        'Gerenciador de processos muito mais leve (não pesa mais na CPU).',
+        'Sobre > Gerar instalador para usuários (.exe): cria o Instalar-TM-TECH.exe para enviar a quem for usar.'
+    )
     '2.8' = @(
         'Assistente de limpeza: ao abrir, o TM TECH analisa o PC e oferece limpar temporários, cache do Chrome e do Edge, Windows Update, Otimização de Entrega, relatórios de erro e a Lixeira.',
         'O assistente pode falar as mensagens em voz alta (dá para desligar).',
@@ -3948,6 +3971,83 @@ function Start-FileSearch([string]$Computer = '') {
     $task = $Tasks | Where-Object { $_.Name -eq 'Procurar arquivos (busca)' } | Select-Object -First 1
     Show-Section 'sistema'
     Invoke-Task $task $false @{ Nome = $nome; Roots = $roots }
+}
+
+# ------------------------------------------------------------------ gerar instalador .exe para usuários (IExpress do Windows)
+$InstallerCode = @'
+$ErrorActionPreference = 'Stop'
+$dest = Join-Path $env:LOCALAPPDATA 'Programs\TM-Tech'
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+$files = 'Painel.ps1', 'TM-Tech.ico', 'Abrir.bat', 'Abrir como administrador.bat', 'Desinstalar.bat', 'LEIA-ME.txt', 'Manual.pdf', 'Tutorial.mp4'
+foreach ($name in $files) {
+    $src = Join-Path $PSScriptRoot $name
+    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $dest -Force }
+}
+Get-ChildItem -LiteralPath $dest -File | Unblock-File -ErrorAction SilentlyContinue
+
+$ps = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$painel = Join-Path $dest 'Painel.ps1'
+$w = New-Object -ComObject WScript.Shell
+foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
+    # remove atalhos de versões anteriores
+    foreach ($old in 'TM TECH 2.0 Premium.lnk', 'TM TECH Premium (Administrador).lnk', 'TM TECH Premium.lnk') {
+        Remove-Item -LiteralPath (Join-Path $folder $old) -ErrorAction SilentlyContinue
+    }
+    # um único atalho: abre sem a janela do PowerShell e pergunta o modo (Técnico ou Consulta)
+    $link = $w.CreateShortcut((Join-Path $folder 'TM TECH Premium.lnk'))
+    $link.TargetPath = $ps
+    $link.Arguments = ('-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $painel)
+    $link.WorkingDirectory = $dest
+    $link.IconLocation = (Join-Path $dest 'TM-Tech.ico') + ',0'
+    $link.WindowStyle = 7
+    $link.Description = 'TM TECH - Central de Suporte TI'
+    $link.Save()
+}
+Write-Host ''
+Write-Host 'TM TECH instalado em:' $dest
+Write-Host 'Atalho "TM TECH Premium" criado na Area de Trabalho e no menu Iniciar.'
+Write-Host 'Ao abrir, escolha: Modo Tecnico (administrador) ou Modo Consulta.'
+'@
+$BuildExeCode = @'
+$tmp = Join-Path $env:TEMP ('TMTech-Exe-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+foreach ($a in 'Painel.ps1', 'TM-Tech.ico', 'Abrir.bat', 'Abrir como administrador.bat', 'Desinstalar.bat', 'LEIA-ME.txt') {
+    $src = Join-Path $SrcDir $a
+    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $tmp }
+}
+[IO.File]::WriteAllText((Join-Path $tmp 'Instalar.ps1'), $InstCode, (New-Object Text.UTF8Encoding($true)))
+$nomes = @(Get-ChildItem -LiteralPath $tmp -File | ForEach-Object { $_.Name })
+$sed = Join-Path $tmp 'instalador.sed'
+$l = New-Object System.Collections.ArrayList
+foreach ($x in '[Version]', 'Class=IEXPRESS', 'SEDVersion=3', '[Options]', 'PackagePurpose=InstallApp', 'ShowInstallProgramWindow=0', 'HideExtractAnimation=1', 'UseLongFileName=1', 'InsideCompressed=0', 'CAB_FixedSize=0', 'CAB_ResvCodeSigning=0', 'RebootMode=N',
+    'InstallPrompt=%InstallPrompt%', 'DisplayLicense=%DisplayLicense%', 'FinishMessage=%FinishMessage%', 'TargetName=%TargetName%', 'FriendlyName=%FriendlyName%', 'AppLaunched=%AppLaunched%', 'PostInstallCmd=%PostInstallCmd%', 'AdminQuietInstCmd=%AdminQuietInstCmd%', 'UserQuietInstCmd=%UserQuietInstCmd%', 'SourceFiles=SourceFiles', '[Strings]',
+    'InstallPrompt=', 'DisplayLicense=', 'FinishMessage=TM TECH instalado! Use o atalho TM TECH Premium na Area de Trabalho.', "TargetName=$Dest", "FriendlyName=TM TECH $Ver Premium - Instalador",
+    'AppLaunched=powershell.exe -NoProfile -ExecutionPolicy Bypass -File Instalar.ps1', 'PostInstallCmd=<None>', 'AdminQuietInstCmd=', 'UserQuietInstCmd=') { [void]$l.Add($x) }
+for ($i = 0; $i -lt $nomes.Count; $i++) { if ($nomes[$i] -ne 'instalador.sed') { [void]$l.Add(('FILE{0}="{1}"' -f $i, $nomes[$i])) } }
+[void]$l.Add('[SourceFiles]'); [void]$l.Add("SourceFiles0=$tmp\"); [void]$l.Add('[SourceFiles0]')
+for ($i = 0; $i -lt $nomes.Count; $i++) { if ($nomes[$i] -ne 'instalador.sed') { [void]$l.Add(('%FILE{0}%=' -f $i)) } }
+[IO.File]::WriteAllLines($sed, [string[]]$l, [Text.Encoding]::Default)
+Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue
+$p = Start-Process -FilePath "$env:windir\System32\iexpress.exe" -ArgumentList ('/N /Q "{0}"' -f $sed) -Wait -PassThru -WindowStyle Hidden
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $Dest) { 'ok' } else { 'O IExpress não gerou o arquivo (código ' + $p.ExitCode + ').' }
+'@
+function New-InstallerExe {
+    $dest = Join-Path ([Environment]::GetFolderPath('Desktop')) ("Instalar-TM-TECH-$AppVersion.exe")
+    $statusLbl.Text = 'Gerando o instalador .exe...'
+    Start-BgJob $BuildExeCode @{ SrcDir = $AppDir; Dest = $dest; InstCode = $InstallerCode; Ver = $AppVersion } {
+        param($out, $st)
+        $r = [string](@($out) | Select-Object -Last 1)
+        if ($r -eq 'ok') {
+            $statusLbl.Text = "Instalador gerado: $($st.Dest)"
+            Write-Log 'Instalador .exe gerado' $st.Dest
+            [void][Windows.Forms.MessageBox]::Show("Instalador criado na Área de Trabalho:`n$([IO.Path]::GetFileName($st.Dest))`n`nEnvie esse arquivo para o usuário. Ele dá dois cliques e o TM TECH é instalado com o atalho e a atualização automática.`n`nNa primeira vez o Windows pode mostrar 'O Windows protegeu o computador': clique em Mais informações > Executar assim mesmo.", 'TM TECH', 'OK', 'Information')
+            Start-Process explorer.exe -ArgumentList ('/select,"{0}"' -f $st.Dest)
+        } else {
+            $statusLbl.Text = 'Não foi possível gerar o instalador.'
+            [void][Windows.Forms.MessageBox]::Show("Não foi possível gerar o instalador:`n$r", 'TM TECH', 'OK', 'Warning')
+        }
+    } @{ Dest = $dest }
 }
 
 function Show-About {

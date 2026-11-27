@@ -1,11 +1,11 @@
 {
-  "versao": "2.8",
+  "versao": "2.9",
   "data": "2026-11-26",
-  "notas": "Assistente de limpeza que analisa o PC e conversa com você (até por voz): temporários, cache do Chrome e do Edge, Windows Update e Lixeira. Procurar arquivos pelo nome neste PC e na rede. Janelas de nova versão e de novidades.",
+  "notas": "Cards das ferramentas sem cortes (3 colunas). Nota de saúde com rótulos curtos. Gerenciador de processos mais leve. Novo: gerar instalador .exe para enviar aos usuários (Sobre).",
   "arquivos": [
     {
       "nome": "Painel.ps1",
-      "sha256": "CC5C68CC655F689EB33467F32CF79C51FE4A5A5C55E6D66276EACDC7DAFFC2D1"
+      "sha256": "F379D4DE5EAD9AC0A78C5A0397B5A07C20C700B7E0E392EFF8F38926D65BD305"
     },
     {
       "nome": "Instalar.ps1",
@@ -29,7 +29,7 @@
     },
     {
       "nome": "LEIA-ME.txt",
-      "sha256": "548242C1D5D0625678562B7DB20A76C96743935E6850B26419270F4F4E1F8C93"
+      "sha256": "3946188B09623C46C281B55742743A729185416F4B4793BA3B6D2874D0E00C83"
     },
     {
       "nome": "TM-Tech.ico",

@@ -1,4 +1,4 @@
-﻿TM TECH 2.8 PREMIUM - Central de Suporte TI
+﻿TM TECH 2.9 PREMIUM - Central de Suporte TI
 Túlio Moura | TI - Suporte - Infraestrutura | @tuliomoura7 | (37) 99145-0502
 
 REQUISITOS
@@ -48,6 +48,14 @@ SEGURANÇA
 - Licenciamento: somente licenças válidas e KMS autorizado pela organização.
 - Use somente em computadores que você administra.
 - Manual.pdf e Tutorial.mp4 são da versão anterior (ilustrativos).
+
+NOVIDADES DA 2.9
+- Cards das ferramentas em 3 colunas: título e descrição aparecem inteiros.
+- Nota de saúde com rótulos curtos (Excelente, Bom, Atenção, Crítico).
+- Gerenciador de processos bem mais leve (lê os dados de cada programa uma vez só).
+- Sobre > Gerar instalador para usuários (.exe): cria o Instalar-TM-TECH.exe na
+  Área de Trabalho. Envie para quem for usar: dois cliques e está instalado, com
+  atalho e atualização automática.
 
 NOVIDADES DA 2.8
 - ASSISTENTE DE LIMPEZA: ao abrir, o TM TECH analisa o PC e conversa com você
