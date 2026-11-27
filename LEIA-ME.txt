@@ -1,4 +1,4 @@
-﻿TM TECH 2.4 PREMIUM - Central de Suporte TI
+﻿TM TECH 2.7 PREMIUM - Central de Suporte TI
 Túlio Moura | TI - Suporte - Infraestrutura | @tuliomoura7 | (37) 99145-0502
 
 REQUISITOS
@@ -48,6 +48,35 @@ SEGURANÇA
 - Licenciamento: somente licenças válidas e KMS autorizado pela organização.
 - Use somente em computadores que você administra.
 - Manual.pdf e Tutorial.mp4 são da versão anterior (ilustrativos).
+
+NOVIDADES DA 2.7
+- Nome do computador e usuário logado em destaque no topo, com selo do modo.
+- Barra de progresso mais visível; SFC, DISM e CHKDSK mostram a porcentagem real.
+- ACESSO REMOTO (nova seção):
+  * Mapa da rede: PCs, impressoras e equipamentos com nome, IP, MAC e o que cada
+    um aceita (Área de Trabalho Remota, pastas, diagnóstico remoto, impressora).
+  * Acessar com um clique: Área de Trabalho Remota, AnyDesk, C$ e pastas.
+  * Verificar a saúde de outro PC à distância (WinRM / PowerShell remoto).
+  * ID do AnyDesk deste PC no topo (clique para copiar e abrir o AnyDesk).
+  * Habilitar Área de Trabalho Remota e diagnóstico remoto, e passo a passo da GPO.
+- ANTES E DEPOIS: mede o PC, otimiza, mede de novo e gera PDF comparando nota,
+  espaço livre, temporários, memória e cada item da verificação.
+
+NOVIDADES DA 2.6
+- Relatórios em PDF com painel visual: nota de saúde em anel, barras de CPU,
+  memória e disco, tempo ligado e placar de OK / avisos / falhas.
+- Lista da saúde do PC com selos coloridos no relatório.
+- Contato do técnico no topo e no rodapé, com Instagram e WhatsApp clicáveis.
+- Pronto para impressão: as cores saem na impressora e os títulos não ficam
+  soltos no fim da página.
+
+NOVIDADES DA 2.5
+- Tela inicial cabe inteira em notebook (1366x768): atalhos em 2 linhas de 6.
+- Botões "Verificar agora" e "Otimização rápida" no lugar certo; botão de
+  atendimento sem corte.
+- PDF: tenta Edge e Chrome, funciona no Modo Técnico (administrador) e espera o
+  arquivo ficar pronto; se falhar, abre no navegador (Ctrl+P > Salvar como PDF).
+- Cards das ferramentas mostram a descrição completa (2 linhas).
 
 NOVIDADES DA 2.4
 - ATENDIMENTOS: botão "+ Abrir atendimento" no topo. Informe cliente, usuário,

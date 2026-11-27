@@ -1,11 +1,11 @@
 {
-  "versao": "2.4",
+  "versao": "2.7",
   "data": "2026-11-26",
-  "notas": "Registro de atendimentos (PDF do atendimento, resumo para WhatsApp, histórico por PC, relatório do mês) e atualização automática pelo GitHub.",
+  "notas": "Acesso remoto (mapa da rede, AnyDesk, Área de Trabalho Remota, saúde à distância), relatório Antes x Depois, nome do PC em destaque e barra de progresso com porcentagem.",
   "arquivos": [
     {
       "nome": "Painel.ps1",
-      "sha256": "365700AE662E1370AFA29E657FE6FB5718F1A4050A72F5B73C71EA98EA19AA1F"
+      "sha256": "551679FF2012A4C1B8ABEA8A1C458056E7820AF95A4330C6C1DBE6C4B6363E1A"
     },
     {
       "nome": "Instalar.ps1",
@@ -29,7 +29,7 @@
     },
     {
       "nome": "LEIA-ME.txt",
-      "sha256": "32A6520B2CDDD985B9A21C43FFF718AAB56F7A5CFBE08FB412BAF66CD4BED72F"
+      "sha256": "0DF12CC496F6CCE2EEBB0A65253BCCE23A4120A9973A08E553EF1187B3A263DD"
     },
     {
       "nome": "TM-Tech.ico",
