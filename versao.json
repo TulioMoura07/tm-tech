@@ -1,11 +1,11 @@
 {
-  "versao": "2.7",
+  "versao": "2.8",
   "data": "2026-11-26",
-  "notas": "Acesso remoto (mapa da rede, AnyDesk, Área de Trabalho Remota, saúde à distância), relatório Antes x Depois, nome do PC em destaque e barra de progresso com porcentagem.",
+  "notas": "Assistente de limpeza que analisa o PC e conversa com você (até por voz): temporários, cache do Chrome e do Edge, Windows Update e Lixeira. Procurar arquivos pelo nome neste PC e na rede. Janelas de nova versão e de novidades.",
   "arquivos": [
     {
       "nome": "Painel.ps1",
-      "sha256": "551679FF2012A4C1B8ABEA8A1C458056E7820AF95A4330C6C1DBE6C4B6363E1A"
+      "sha256": "CC5C68CC655F689EB33467F32CF79C51FE4A5A5C55E6D66276EACDC7DAFFC2D1"
     },
     {
       "nome": "Instalar.ps1",
@@ -29,7 +29,7 @@
     },
     {
       "nome": "LEIA-ME.txt",
-      "sha256": "0DF12CC496F6CCE2EEBB0A65253BCCE23A4120A9973A08E553EF1187B3A263DD"
+      "sha256": "548242C1D5D0625678562B7DB20A76C96743935E6850B26419270F4F4E1F8C93"
     },
     {
       "nome": "TM-Tech.ico",

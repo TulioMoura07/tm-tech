@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 <#
-    TM TECH 2.7 PREMIUM - Central de Suporte TI
+    TM TECH 2.8 PREMIUM - Central de Suporte TI
     Túlio Moura | TI - Suporte - Infraestrutura | @tuliomoura7 | (37) 99145-0502
 
     Windows 10/11 - Windows PowerShell 5.1 - Windows Forms
@@ -10,7 +10,7 @@
 param([switch]$Admin, [switch]$Normal, [switch]$Elevated, [switch]$Restart)
 
 $ErrorActionPreference = 'Stop'
-$AppVersion = '2.7'
+$AppVersion = '2.8'
 $AppDir = $PSScriptRoot
 
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -456,6 +456,44 @@ function Get-ShutdownReport([int]$Dias = 30) {
     }
 }
 
+function Measure-OldFiles([string]$Root, [int]$Hours) {
+    $total = [int64]0
+    if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return $total }
+    $limit = (Get-Date).AddHours(-$Hours)
+    $stack = New-Object System.Collections.Stack
+    try { $stack.Push((Get-Item -LiteralPath $Root -Force)) } catch { return $total }
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        try { $items = $dir.GetFileSystemInfos() } catch { continue }
+        foreach ($i in $items) {
+            if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if ($i -is [IO.DirectoryInfo]) { $stack.Push($i); continue }
+            if ($i.LastWriteTime -lt $limit) { $total += $i.Length }
+        }
+    }
+    $total
+}
+function Get-CleanTargets {
+    $nav = @()
+    foreach ($root in @("$P\AppData\Local\Google\Chrome\User Data", "$P\AppData\Local\Microsoft\Edge\User Data")) {
+        if (Test-Path -LiteralPath $root) {
+            foreach ($perf in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' })) {
+                foreach ($sub in 'Cache\Cache_Data', 'Code Cache', 'GPUCache', 'Service Worker\CacheStorage') { $nav += (Join-Path $perf.FullName $sub) }
+            }
+        }
+    }
+    [ordered]@{
+        tempu     = @{ Nome = 'Arquivos temporários do usuário'; Dirs = @("$P\AppData\Local\Temp"); Admin = $false; Padrao = $true; Aviso = '' }
+        inet      = @{ Nome = 'Cache de internet do Windows'; Dirs = @("$P\AppData\Local\Microsoft\Windows\INetCache"); Admin = $false; Padrao = $true; Aviso = '' }
+        navegador = @{ Nome = 'Cache do Chrome e do Edge'; Dirs = $nav; Admin = $false; Padrao = $true; Aviso = 'não apaga senhas, favoritos nem histórico' }
+        wer       = @{ Nome = 'Relatórios de erro do Windows'; Dirs = @("$P\AppData\Local\Microsoft\Windows\WER", "$P\AppData\Local\CrashDumps", "$env:ProgramData\Microsoft\Windows\WER"); Admin = $false; Padrao = $true; Aviso = '' }
+        tempw     = @{ Nome = 'Temporários do Windows'; Dirs = @("$env:windir\Temp"); Admin = $true; Padrao = $true; Aviso = '' }
+        wu        = @{ Nome = 'Downloads antigos do Windows Update'; Dirs = @("$env:windir\SoftwareDistribution\Download"); Admin = $true; Padrao = $true; Aviso = 'já instalados' }
+        entrega   = @{ Nome = 'Cache da Otimização de Entrega'; Dirs = @("$env:windir\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache"); Admin = $true; Padrao = $true; Aviso = '' }
+        lixeira   = @{ Nome = 'Lixeira'; Dirs = @(); Admin = $false; Padrao = $false; Aviso = 'apaga de vez, não dá para recuperar' }
+    }
+}
+
 function Invoke-Otimizacao {
     Head 'Otimização rápida'
     L 'Usuário logado' $U
@@ -598,6 +636,49 @@ T 'sistema' 'Verificação geral do PC' 'Analisa disco, memória, antivírus, fi
     ">>> Nota de saúde: $nota / 100  ($avisos ponto(s) para melhorar)"
     if ($avisos) { 'Na tela Início, clique em "Resolver" ao lado de cada aviso.' }
 }
+T 'sistema' 'Procurar arquivos pelo nome' 'Procura arquivos neste PC, nas unidades de rede ou em outro computador da rede. Resultados ao vivo.' 'U' { Start-FileSearch '' }
+T 'remoto' 'Procurar arquivos na rede' 'Procura um arquivo pelo nome nas pastas compartilhadas (e no C$) de um computador da rede.' 'U' { Start-FileSearch '' }
+T 'oculto' 'Procurar arquivos (busca)' 'Busca de arquivos.' '' {
+    $nome = [string]$In.Nome
+    $padrao = if ($nome -match '[\*\?]') { $nome } else { "*$nome*" }
+    $ignorar = '\\Windows\\(WinSxS|Installer|servicing|assembly)|\\\$Recycle\.Bin|\\System Volume Information|\\AppData\\Local\\(Temp|Packages|Microsoft\\Windows\\INetCache)|\\node_modules\\'
+    $max = 1000
+    $achados = 0; $pastas = 0
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    L 'Procurando por' $padrao
+    L 'Onde' (@($In.Roots) -join '  |  ')
+    ''
+    '{0,-16}  {1,10}  {2}' -f 'Modificado', 'Tamanho', 'Caminho'
+    foreach ($root in @($In.Roots)) {
+        if ($achados -ge $max) { break }
+        Head ("Procurando em " + $root)
+        $stack = New-Object System.Collections.Stack
+        try { $stack.Push([IO.DirectoryInfo]::new($root)) } catch { "[!] Não foi possível abrir $root"; continue }
+        while ($stack.Count -gt 0 -and $achados -lt $max) {
+            $dir = $stack.Pop()
+            $pastas++
+            try {
+                foreach ($fi in $dir.EnumerateFiles($padrao)) {
+                    $achados++
+                    $tam = if ($fi.Length -ge 1MB) { '{0:N1} MB' -f ($fi.Length / 1MB) } else { '{0:N0} KB' -f [Math]::Ceiling($fi.Length / 1KB) }
+                    '{0:dd/MM/yyyy HH:mm}  {1,10}  {2}' -f $fi.LastWriteTime, $tam, $fi.FullName
+                    if ($achados -ge $max) { break }
+                }
+            } catch { }
+            try {
+                foreach ($sd in $dir.EnumerateDirectories()) {
+                    if ($sd.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                    if ($sd.FullName -match $ignorar) { continue }
+                    $stack.Push($sd)
+                }
+            } catch { }
+        }
+    }
+    ''
+    if ($achados -ge $max) { "[AVISO] Mostrando os primeiros $max resultados. Use um nome mais específico." }
+    if ($achados) { "[OK] $achados arquivo(s) encontrado(s) em $pastas pasta(s), em $([Math]::Round($sw.Elapsed.TotalSeconds)) s." } else { "[AVISO] Nenhum arquivo encontrado ($pastas pasta(s) verificadas)." }
+    'Dica: selecione um caminho no console e copie (Ctrl+C) para abrir no Explorador.'
+}
 T 'sistema' 'Ficha completa do computador' 'Modelo, série, placa-mãe, CPU, memórias por slot, discos, vídeo, monitores e rede.' '' { Get-Ficha }
 T 'sistema' 'Usuário logado e perfis' 'Quem está usando o PC agora e os perfis existentes na máquina.' '' {
     Head 'Sessão'
@@ -666,6 +747,38 @@ T 'manut' 'Erros críticos recentes' 'Eventos críticos e de erro do sistema nos
 }
 
 # ---- Limpeza e otimização
+T 'limpeza' 'Assistente de limpeza' 'Analisa o PC e mostra quanto pode ser limpo (temporários, navegadores, Windows Update, Lixeira). Você escolhe o que limpar.' 'U' { Start-CleanupAssistant $true }
+T 'oculto' 'Limpeza completa (assistente)' 'Limpeza escolhida no assistente.' '' {
+    $sel = @($In)
+    $alvos = Get-CleanTargets
+    $dk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
+    $antes = [double]$dk.FreeSpace
+    Head 'Limpeza completa'
+    L 'Usuário logado' $U
+    L 'Espaço livre antes' ('{0:N2} GB' -f ($antes / 1GB))
+    foreach ($id in $sel) {
+        $item = $alvos[$id]
+        if (-not $item) { continue }
+        if ($id -eq 'lixeira') {
+            try { Clear-RecycleBin -Force -ErrorAction Stop; '[OK] Lixeira esvaziada.' } catch { '[AVISO] Lixeira: ' + $_.Exception.Message }
+            continue
+        }
+        if ($id -eq 'entrega') {
+            try { Delete-DeliveryOptimizationCache -Force -ErrorAction Stop; '[OK] Cache da Otimização de Entrega limpo.'; continue } catch { }
+        }
+        $qtd = 0; $bytes = [int64]0; $falha = 0
+        foreach ($d in $item.Dirs) { $r = Remove-OldFiles $d 24; $qtd += $r.Count; $bytes += $r.Bytes; $falha += $r.Fail }
+        $extra = if ($falha) { "  ($falha em uso, mantidos)" } else { '' }
+        '[OK] {0,-38} {1,6} arquivo(s)  {2,10:N1} MB{3}' -f $item.Nome, $qtd, ($bytes / 1MB), $extra
+    }
+    ipconfig.exe /flushdns | Out-Null
+    '[OK] Cache de DNS limpo.'
+    Start-Sleep -Seconds 2
+    $depois = [double](Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'").FreeSpace
+    ''
+    L 'Espaço livre depois' ('{0:N2} GB' -f ($depois / 1GB))
+    '>>> Espaço liberado: {0:N1} MB. A nota de saúde será recalculada.' -f ([Math]::Max(0, ($depois - $antes)) / 1MB)
+}
 T 'limpeza' 'Otimização rápida (1 clique)' 'Limpa temporários do usuário logado e do Windows, cache de internet, relatórios de erro e DNS. Só apaga arquivos com mais de 24h.' 'C' { Invoke-Otimizacao }
 T 'limpeza' 'Antes e depois (otimização com relatório PDF)' 'Mede o PC, faz a otimização e mede de novo. Gera um PDF comparando nota, espaço, temporários e memória.' 'CP' {
     function Get-Foto {
@@ -2084,7 +2197,7 @@ $scoreCard.Add_Paint({
 $btnCheck = New-FlatButton 'Verificar agora' $C.Accent { Start-HealthCheck }
 $btnCheck.AutoSize = $false
 $btnCheck.Size = [Drawing.Size]::new((px 126), (px 34))
-$btnQuick = New-FlatButton 'Otimização rápida' $C.Border { Invoke-HealthFix 'Otimização rápida (1 clique)' }
+$btnQuick = New-FlatButton 'Assistente de limpeza' $C.Border { Start-CleanupAssistant $true }
 $btnQuick.AutoSize = $false
 $btnQuick.Size = [Drawing.Size]::new((px 142), (px 34))
 $scoreCard.Controls.Add($btnCheck)
@@ -2131,6 +2244,7 @@ function Update-HealthUI($checks) {
     $alertsFlow.ResumeLayout()
     $alertsBox.Invalidate()
     Write-Log 'Verificação de saúde' ("nota {0} ({1} crítico(s), {2} aviso(s))" -f $t.Score, $t.Bad, $t.Warn)
+    if (-not $Script:HealthReady) { $Script:HealthReady = $true; Invoke-AutoAssistant }
     if ($Script:Atend) {
         if ($null -eq $Script:Atend.NotaAntes -or $Script:Atend.NotaAntes -lt 0) { $Script:Atend.NotaAntes = $t.Score }
         Add-AtendAction 'Verificação de saúde' ("nota $($t.Score)/100") 0 ((@($lista | Where-Object { $_.State -ne 'ok' } | ForEach-Object { $_.Name })) -join ', ')
@@ -3286,8 +3400,10 @@ try {
 function Start-UpdateCheck([bool]$Manual = $false) {
     Start-BgJob $CheckUpdateCode @{ UpdBase = $UpdateBase } {
         param($out, $st)
+        $Script:UpdChecked = $true
         $r = @($out) | Select-Object -Last 1
         if (-not $r -or -not $r.Ok) {
+            Invoke-AutoAssistant
             if ($st.Manual) { [void][Windows.Forms.MessageBox]::Show("Não foi possível verificar atualizações:`n$($r.Erro)", 'TM TECH', 'OK', 'Warning') }
             return
         }
@@ -3299,8 +3415,13 @@ function Start-UpdateCheck([bool]$Manual = $false) {
             $btnUpdate.Visible = $true
             Set-HeaderButtons
             Write-Log 'Atualização disponível' $r.Versao
-            if ($st.Manual) { Invoke-Update }
-        } elseif ($st.Manual) {
+            # aviso automático com as notas da versão
+            if (-not $Script:Run -and -not $Script:Atend) { Invoke-Update }
+            Invoke-AutoAssistant
+        } else {
+            Invoke-AutoAssistant
+        }
+        if (-not $nova -and $st.Manual) {
             [void][Windows.Forms.MessageBox]::Show("Você já está na versão mais recente ($AppVersion).", 'TM TECH', 'OK', 'Information')
         }
     } @{ Manual = $Manual }
@@ -3310,8 +3431,11 @@ function Invoke-Update {
     if (-not $u) { Start-UpdateCheck $true; return }
     if ($Script:Run) { [void][Windows.Forms.MessageBox]::Show('Aguarde a ferramenta em execução terminar.', 'TM TECH'); return }
     if ($Script:Atend) { [void][Windows.Forms.MessageBox]::Show('Feche o atendimento em andamento antes de atualizar.', 'TM TECH'); return }
-    $r = [Windows.Forms.MessageBox]::Show("Atualizar o TM TECH de $AppVersion para $($u.Versao)?`n`nNovidades:`n$($u.Notas)`n`nO painel será fechado e reaberto sozinho.", 'Atualização disponível', 'YesNo', 'Information')
-    if ($r -ne 'Yes') { return }
+    if ($Script:ModalOpen) { return }
+    $notas = @(([string]$u.Notas -split '(?<=\.)\s+') | Where-Object { $_.Trim() })
+    $notas += 'O painel será fechado e reaberto sozinho, já na versão nova.'
+    $ok = Show-InfoDialog 'Atualização disponível' "Nova versão $($u.Versao) do TM TECH disponível (você está na $AppVersion). Novidades:" $notas 'Atualizar agora' 'Depois' 0xE896
+    if (-not $ok) { return }
     $btnUpdate.Enabled = $false
     $btnUpdate.Text = '  Baixando atualização...  '
     Set-HeaderButtons
@@ -3541,8 +3665,289 @@ function Show-NetworkMap {
             @{ T = 'Verificar saúde (à distância)'; Color = $C.Green; Do = { param($g1, $row) Invoke-RemoteHealth $row } },
             @{ T = 'Abrir C$'; Color = $C.Border; Do = { param($g1, $row) if ($row) { Start-Process explorer.exe ('\\' + $row.IP + '\c$') } } },
             @{ T = 'Pastas'; Color = $C.Border; Do = { param($g1, $row) if ($row) { Start-Process explorer.exe ('\\' + $row.IP) } } },
-            @{ T = 'Página web'; Color = $C.Border; Do = { param($g1, $row) if ($row) { Start-Process ('http://' + $row.IP) } } })
+            @{ T = 'Página web'; Color = $C.Border; Do = { param($g1, $row) if ($row) { Start-Process ('http://' + $row.IP) } } },
+            @{ T = 'Procurar arquivos aqui'; Color = $C.Border; Do = { param($g1, $row) if ($row) { $alvo = if ($row.Nome -ne '-') { $row.Nome } else { $row.IP }; $g1.Form.Close(); Start-FileSearch $alvo } } })
     }
+}
+
+# ------------------------------------------------------------------ assistente de limpeza e janelas de aviso
+$Novidades = [ordered]@{
+    '2.8' = @(
+        'Assistente de limpeza: ao abrir, o TM TECH analisa o PC e oferece limpar temporários, cache do Chrome e do Edge, Windows Update, Otimização de Entrega, relatórios de erro e a Lixeira.',
+        'O assistente pode falar as mensagens em voz alta (dá para desligar).',
+        'Janela de novidades depois de cada atualização e janela "Nova versão disponível" com as notas da versão.',
+        'Procurar arquivos pelo nome neste PC, nas unidades de rede e nos computadores da rede (também pelo Mapa da rede).'
+    )
+    '2.7' = @(
+        'Acesso remoto: mapa da rede, AnyDesk, Área de Trabalho Remota e verificação de saúde à distância.',
+        'Relatório Antes x Depois da otimização em PDF.',
+        'Nome do PC e usuário em destaque e barra de progresso com porcentagem.'
+    )
+}
+$Script:ModalOpen = $false
+function Show-InfoDialog([string]$Title, [string]$Headline, [string[]]$Items, [string]$OkText = 'OK', [string]$CancelText = '', [int]$Glyph = 0xE789) {
+    $Script:ModalOpen = $true
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = $Title
+    $dlg.FormBorderStyle = 'FixedDialog'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.StartPosition = 'CenterScreen'
+    $dlg.ClientSize = [Drawing.Size]::new((px 560), (px 120) + (px 46) * [Math]::Max(1, $Items.Count) + (px 60))
+    $dlg.BackColor = $C.Side; $dlg.ForeColor = $C.White; $dlg.Font = $F.Label
+    $dlg.TopMost = $true
+    try { $dlg.Icon = $form.Icon } catch { }
+    $topo = New-Object Windows.Forms.Panel
+    $topo.Dock = 'Top'; $topo.Height = px 90
+    $topo.Tag = @{ Head = $Headline; Glyph = (G $Glyph) }
+    Set-DoubleBuffer $topo
+    $topo.Add_Paint({
+            param($s, $e)
+            $g = $e.Graphics
+            $g.Clear($C.Side)
+            Draw-Text $g $s.Tag.Glyph $F.TileIcon (Rect (px 18) (px 18) (px 48) (px 48)) $C.Cyan $TF_C
+            Draw-Text $g $s.Tag.Head $F.TileText (Rect (px 76) (px 14) ($s.Width - (px 92)) (px 64)) $C.White $TF_WRAP
+        })
+    $lista = New-Object Windows.Forms.Label
+    $lista.Location = [Drawing.Point]::new((px 24), (px 96))
+    $lista.Size = [Drawing.Size]::new((px 512), (px 46) * [Math]::Max(1, $Items.Count))
+    $lista.ForeColor = $C.White
+    $lista.Font = $F.Sub
+    $lista.Text = (@($Items | ForEach-Object { '•  ' + $_ }) -join "`n`n")
+    $ok = New-DlgButton $OkText $C.Accent (px 24) ($dlg.ClientSize.Height - (px 52)) (px 200)
+    $ok.DialogResult = 'OK'
+    $dlg.Controls.AddRange(@($topo, $lista, $ok))
+    $dlg.AcceptButton = $ok
+    if ($CancelText) {
+        $no = New-DlgButton $CancelText $C.Border (px 236) ($dlg.ClientSize.Height - (px 52)) (px 140)
+        $no.DialogResult = 'Cancel'
+        $dlg.Controls.Add($no)
+        $dlg.CancelButton = $no
+    }
+    $r = ($dlg.ShowDialog($form) -eq 'OK')
+    $dlg.Dispose()
+    $Script:ModalOpen = $false
+    $r
+}
+function Show-WhatsNew {
+    $ultima = [string]$Config.UltimaVersao
+    if (-not $ultima) {
+        $bk = Get-ChildItem -LiteralPath $AppDir -Directory -Filter 'backup-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+        if ($bk) { $ultima = $bk.Name -replace '^backup-', '' }
+    }
+    if ($ultima -eq $AppVersion) { $Config.UltimaVersao = $AppVersion; Save-Config; return }
+    $Config.UltimaVersao = $AppVersion
+    Save-Config
+    if (-not $ultima) { return }
+    $itens = @()
+    foreach ($v in $Novidades.Keys) { try { if ([version]$v -gt [version]$ultima -and [version]$v -le [version]$AppVersion) { $itens += $Novidades[$v] } } catch { } }
+    if (-not $itens.Count) { $itens = @('Melhorias e correções.') }
+    [void](Show-InfoDialog "Novidades da versão $AppVersion" "TM TECH atualizado para a versão $AppVersion. Veja o que há de novo:" $itens 'Entendi' '' 0xE789)
+    Write-Log 'Novidades exibidas' $AppVersion
+}
+function Speak-Text([string]$Text) {
+    if ($Config.Voz -eq $false) { return }
+    try {
+        if (-not $Script:Voz) {
+            Add-Type -AssemblyName System.Speech
+            $Script:Voz = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            $pt = $Script:Voz.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'pt*' } | Select-Object -First 1
+            if ($pt) { $Script:Voz.SelectVoice($pt.VoiceInfo.Name) }
+            $Script:Voz.Rate = 1
+        }
+        $Script:Voz.SpeakAsyncCancelAll()
+        [void]$Script:Voz.SpeakAsync($Text)
+    } catch { }
+}
+$CleanScanCode = @'
+$t = Get-CleanTargets
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+foreach ($k in @($t.Keys)) {
+    $i = $t[$k]
+    $bytes = [int64]0
+    if ($k -eq 'lixeira') {
+        try { $sh = New-Object -ComObject Shell.Application; foreach ($it in @($sh.Namespace(10).Items())) { try { $bytes += [int64]$it.Size } catch { } } } catch { }
+    } else { foreach ($d in $i.Dirs) { $bytes += (Measure-OldFiles $d 24) } }
+    [pscustomobject]@{ Id = $k; Nome = $i.Nome; Bytes = $bytes; Admin = [bool]$i.Admin; Padrao = [bool]$i.Padrao; Aviso = [string]$i.Aviso; Pode = ((-not $i.Admin) -or $admin) }
+}
+'@
+$Script:AssistDone = $false
+$Script:HealthReady = $false
+$Script:UpdChecked = $false
+function Format-Bytes([double]$b) { if ($b -ge 1GB) { '{0:N2} GB' -f ($b / 1GB) } elseif ($b -ge 1MB) { '{0:N0} MB' -f ($b / 1MB) } elseif ($b -gt 0) { '{0:N0} KB' -f ($b / 1KB) } else { '0' } }
+function Start-CleanupAssistant([bool]$Manual = $false) {
+    if ($Script:Run) { if ($Manual) { [void][Windows.Forms.MessageBox]::Show('Aguarde a ferramenta em execução terminar.', 'TM TECH') }; return }
+    $statusLbl.Text = 'Assistente: analisando o que pode ser limpo...'
+    Start-BgJob $CleanScanCode @{} {
+        param($out, $st)
+        $itens = @($out | Where-Object { $_ -and $_.PSObject.Properties['Id'] })
+        $statusLbl.Text = 'Pronto.'
+        if (-not $itens.Count) { return }
+        $total = [double](@($itens | Where-Object { $_.Pode -and $_.Id -ne 'lixeira' }) | Measure-Object Bytes -Sum).Sum
+        $nota = $scoreCard.Tag.Score
+        if (-not $st.Manual -and $total -lt 300MB -and $nota -ge 85) { return }
+        if ($Script:ModalOpen) { return }
+        Show-CleanupAssistant $itens $st.Manual
+    } @{ Manual = $Manual }
+}
+function Show-CleanupAssistant($itens, [bool]$Manual) {
+    $Script:ModalOpen = $true
+    $nome = ($Ctx.User -split '\\')[-1]
+    $primeiro = (Get-Culture).TextInfo.ToTitleCase((($nome -split ' ')[0]).ToLower())
+    $nota = $scoreCard.Tag.Score
+    $total = [double](@($itens | Where-Object { $_.Pode -and $_.Id -ne 'lixeira' }) | Measure-Object Bytes -Sum).Sum
+    $avisos = @($Script:HealthChecks | Where-Object { $_.State -ne 'ok' }).Count
+    $fala = "Olá, $primeiro! Analisei este computador."
+    if ($nota -ge 0) { $fala += " A nota de saúde é $nota de 100" + $(if ($avisos) { ", com $avisos ponto(s) para melhorar." } else { '.' }) }
+    $fala += " Encontrei $(Format-Bytes $total) que podem ser limpos com segurança: temporários, cache dos navegadores, Windows Update e mais. Quer que eu faça a limpeza agora?"
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = 'Assistente TM TECH'
+    $dlg.FormBorderStyle = 'FixedDialog'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.StartPosition = 'CenterScreen'
+    $dlg.TopMost = $true
+    $dlg.ClientSize = [Drawing.Size]::new((px 620), (px 150) + (px 34) * $itens.Count + (px 96))
+    $dlg.BackColor = $C.Side; $dlg.ForeColor = $C.White; $dlg.Font = $F.Label
+    try { $dlg.Icon = $form.Icon } catch { }
+    $topo = New-Object Windows.Forms.Panel
+    $topo.Dock = 'Top'; $topo.Height = px 140
+    $topo.Tag = @{ Fala = $fala }
+    Set-DoubleBuffer $topo
+    $topo.Add_Paint({
+            param($s, $e)
+            $g = $e.Graphics
+            $g.Clear($C.Side)
+            $bolha = Rect (px 84) (px 14) ($s.Width - (px 102)) ($s.Height - (px 22))
+            Draw-Box $g $bolha $C.Card $C.Cyan (px 12)
+            $circ = Rect (px 18) (px 20) (px 52) (px 52)
+            $g.SmoothingMode = 'AntiAlias'
+            $br = New-Object Drawing.SolidBrush($C.Accent); $g.FillEllipse($br, $circ); $br.Dispose()
+            Draw-Text $g (G 0xE99A) $F.TileIcon $circ $C.White $TF_C
+            Draw-Text $g 'Assistente TM TECH' $F.Badge (Rect (px 14) (px 76) (px 64) (px 30)) $C.Cyan $TF_CW
+            Draw-Text $g $s.Tag.Fala $F.Sub (Rect ($bolha.X + (px 14)) ($bolha.Y + (px 10)) ($bolha.Width - (px 28)) ($bolha.Height - (px 20))) $C.White $TF_WRAP
+        })
+    $dlg.Controls.Add($topo)
+    $lblTotal = New-Object Windows.Forms.Label
+    $lblTotal.AutoSize = $true
+    $lblTotal.Font = $F.TileText
+    $lblTotal.ForeColor = $C.Green
+    $checks = New-Object System.Collections.ArrayList
+    $y = px 150
+    foreach ($it in $itens) {
+        $cb = New-Object Windows.Forms.CheckBox
+        $txt = '{0}  —  {1}' -f $it.Nome, (Format-Bytes $it.Bytes)
+        if ($it.Aviso) { $txt += "   ($($it.Aviso))" }
+        if (-not $it.Pode) { $txt += '   [precisa do Modo Técnico]' }
+        $cb.Text = $txt
+        $cb.Tag = $it
+        $cb.AutoSize = $true
+        $cb.ForeColor = $(if ($it.Id -eq 'lixeira') { $C.Amber } elseif ($it.Pode) { $C.White } else { $C.Muted })
+        $cb.Enabled = [bool]$it.Pode
+        $cb.Checked = ($it.Pode -and $it.Padrao -and $it.Bytes -gt 0)
+        $cb.Location = [Drawing.Point]::new((px 24), $y)
+        $cb.Add_CheckedChanged({ Update-CleanTotal })
+        [void]$checks.Add($cb)
+        $dlg.Controls.Add($cb)
+        $y += px 34
+    }
+    $lblTotal.Location = [Drawing.Point]::new((px 24), $y + (px 4))
+    $dlg.Controls.Add($lblTotal)
+    $Script:CleanChecks = $checks
+    $Script:CleanTotalLbl = $lblTotal
+    Update-CleanTotal
+    $ok = New-DlgButton 'Limpar agora' $C.Green (px 24) ($dlg.ClientSize.Height - (px 52)) (px 170)
+    $ok.ForeColor = [Drawing.Color]::FromArgb(10, 30, 15)
+    $ok.DialogResult = 'OK'
+    $no = New-DlgButton 'Agora não' $C.Border (px 204) ($dlg.ClientSize.Height - (px 52)) (px 120)
+    $no.DialogResult = 'Cancel'
+    $ckHoje = New-Object Windows.Forms.CheckBox
+    $ckHoje.Text = 'Não perguntar hoje'; $ckHoje.AutoSize = $true; $ckHoje.ForeColor = $C.Muted; $ckHoje.Font = $F.ToolDesc
+    $ckHoje.Location = [Drawing.Point]::new((px 340), ($dlg.ClientSize.Height - (px 52)))
+    $ckVoz = New-Object Windows.Forms.CheckBox
+    $ckVoz.Text = 'Falar as mensagens'; $ckVoz.AutoSize = $true; $ckVoz.ForeColor = $C.Muted; $ckVoz.Font = $F.ToolDesc
+    $ckVoz.Location = [Drawing.Point]::new((px 340), ($dlg.ClientSize.Height - (px 30)))
+    $ckVoz.Checked = ($Config.Voz -ne $false)
+    $ckVoz.Add_CheckedChanged({ param($s, $e) $Config.Voz = $s.Checked; Save-Config; if (-not $s.Checked -and $Script:Voz) { try { $Script:Voz.SpeakAsyncCancelAll() } catch { } } })
+    $dlg.Controls.AddRange(@($ok, $no, $ckHoje, $ckVoz))
+    $dlg.AcceptButton = $ok; $dlg.CancelButton = $no
+    $dlg.Add_Shown({ Speak-Text $fala })
+    $r = $dlg.ShowDialog($form)
+    $ids = @($checks | Where-Object { $_.Checked } | ForEach-Object { $_.Tag.Id })
+    if ($ckHoje.Checked) { $Config.AssistDia = (Get-Date -Format 'yyyy-MM-dd'); Save-Config }
+    $dlg.Dispose()
+    $Script:ModalOpen = $false
+    try { if ($Script:Voz) { $Script:Voz.SpeakAsyncCancelAll() } } catch { }
+    if ($r -ne 'OK' -or -not $ids.Count) { return }
+    if ($ids -contains 'lixeira') {
+        $c2 = [Windows.Forms.MessageBox]::Show('A Lixeira será esvaziada e os arquivos dela não poderão ser recuperados. Continuar?', 'Esvaziar Lixeira', 'YesNo', 'Warning')
+        if ($c2 -ne 'Yes') { $ids = @($ids | Where-Object { $_ -ne 'lixeira' }) }
+    }
+    if (-not $ids.Count) { return }
+    $task = $Tasks | Where-Object { $_.Name -eq 'Limpeza completa (assistente)' } | Select-Object -First 1
+    Show-Section 'limpeza'
+    Invoke-Task $task $true $ids
+}
+function Update-CleanTotal {
+    $soma = [double](@($Script:CleanChecks | Where-Object { $_.Checked } | ForEach-Object { $_.Tag.Bytes }) | Measure-Object -Sum).Sum
+    $Script:CleanTotalLbl.Text = 'Total a liberar: ' + (Format-Bytes $soma)
+}
+function Invoke-AutoAssistant {
+    if ($Script:AssistDone -or -not $Script:HealthReady -or -not $Script:UpdChecked -or $Script:ModalOpen -or -not $btnUpdate.Enabled) { return }
+    $Script:AssistDone = $true
+    if ($Config.AssistDia -eq (Get-Date -Format 'yyyy-MM-dd')) { return }
+    if ($Config.AssistAuto -eq $false) { return }
+    Start-CleanupAssistant $false
+}
+
+# ------------------------------------------------------------------ busca de arquivos (este PC, unidades de rede e PCs da rede)
+function Get-NetShares([string]$Computer) {
+    $roots = @()
+    try {
+        $saida = @(net.exe view "\\$Computer" /all 2>$null)
+        foreach ($ln in $saida) {
+            if ($ln -match '^(\S.*?)\s{2,}(Disco|Disk)\b') {
+                $sh = $Matches[1].Trim()
+                if ($sh -notmatch '^(ADMIN\$|IPC\$|print\$)$') { $roots += "\\$Computer\$sh" }
+            }
+        }
+    } catch { }
+    if ($IsAdmin -and -not ($roots -match '\\c\$$')) { $roots += "\\$Computer\c$" }
+    @($roots | Select-Object -Unique)
+}
+function Start-FileSearch([string]$Computer = '') {
+    $nome = [Microsoft.VisualBasic.Interaction]::InputBox('Nome (ou parte do nome) do arquivo. Pode usar * e ? (ex.: orçamento, *.pdf, relatorio*2025*)', 'Procurar arquivos', '')
+    $nome = "$nome".Trim()
+    if (-not $nome) { return }
+    $roots = @()
+    if ($Computer) {
+        $roots = Get-NetShares $Computer
+        if (-not $roots.Count) { [void][Windows.Forms.MessageBox]::Show("Nenhuma pasta compartilhada acessível em $Computer.`nNo Modo Técnico, com conta de administrador do domínio, o C$ também é pesquisado.", 'Procurar arquivos'); return }
+    } else {
+        $opcoes = @('Este computador (todas as unidades)', 'Pastas do usuário logado', 'Unidades de rede mapeadas', 'Um computador da rede (nome ou IP)', 'Uma pasta específica (caminho)')
+        $onde = Show-PickDialog 'Procurar arquivos' "Onde procurar '$nome'?" $opcoes
+        if (-not $onde) { return }
+        switch ($onde) {
+            'Este computador (todas as unidades)' { $roots = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { $_.RootDirectory.FullName }) }
+            'Pastas do usuário logado' { $roots = @($Ctx.Profile) }
+            'Unidades de rede mapeadas' {
+                $roots = @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.DisplayRoot -like '\\*' } | ForEach-Object { $_.Root })
+                if (-not $roots.Count) { [void][Windows.Forms.MessageBox]::Show('Nenhuma unidade de rede mapeada para o usuário que executa o painel.', 'Procurar arquivos'); return }
+            }
+            'Um computador da rede (nome ou IP)' {
+                $pc = [Microsoft.VisualBasic.Interaction]::InputBox('Nome ou IP do computador (ex.: PC-FINANCEIRO ou 192.168.1.50)', 'Procurar arquivos', '')
+                if ("$pc".Trim() -notmatch '^[\w.\-]+$') { return }
+                $roots = Get-NetShares "$pc".Trim()
+                if (-not $roots.Count) { [void][Windows.Forms.MessageBox]::Show("Nenhuma pasta compartilhada acessível em $pc.", 'Procurar arquivos'); return }
+            }
+            default {
+                $dlg = New-Object Windows.Forms.FolderBrowserDialog
+                $dlg.Description = 'Escolha a pasta (pode ser de rede, ex.: \\SERVIDOR\Arquivos)'
+                if ($dlg.ShowDialog($form) -eq 'OK') { $roots = @($dlg.SelectedPath) }
+                $dlg.Dispose()
+                if (-not $roots.Count) { return }
+            }
+        }
+    }
+    $task = $Tasks | Where-Object { $_.Name -eq 'Procurar arquivos (busca)' } | Select-Object -First 1
+    Show-Section 'sistema'
+    Invoke-Task $task $false @{ Nome = $nome; Roots = $roots }
 }
 
 function Show-About {
@@ -3582,7 +3987,7 @@ function Restart-Elevated {
         $form.Close()
     } catch { [void][Windows.Forms.MessageBox]::Show('A elevação foi cancelada.', 'TM TECH') }
 }
-function Invoke-Task($task, [bool]$Recheck = $false) {
+function Invoke-Task($task, [bool]$Recheck = $false, $Preset = $null) {
     if ($task.Ui) {
         try { & $task.Code; Write-Log $task.Name 'Aberto'; if ($task.Name -notmatch 'atendimento') { Add-AtendAction $task.Name 'Aberto' 0 } } catch { [void][Windows.Forms.MessageBox]::Show("Não foi possível abrir: $($_.Exception.Message)", 'TM TECH', 'OK', 'Warning') }
         return
@@ -3593,12 +3998,12 @@ function Invoke-Task($task, [bool]$Recheck = $false) {
         if ($r -eq 'Yes') { Restart-Elevated }
         return
     }
-    if ($task.Confirm) {
+    if ($task.Confirm -and $null -eq $Preset) {
         $r = [Windows.Forms.MessageBox]::Show("$($task.Name)`n`n$($task.Desc)`n`nUsuário logado: $($Ctx.User)`n`nDeseja continuar?", 'Confirmação', 'YesNo', 'Warning')
         if ($r -ne 'Yes') { return }
     }
-    $inputValue = $null
-    if ($task.Ask) { $inputValue = & $task.Ask; if ($null -eq $inputValue) { return } }
+    $inputValue = $Preset
+    if ($task.Ask -and $null -eq $Preset) { $inputValue = & $task.Ask; if ($null -eq $inputValue) { return } }
 
     $rtb.Clear()
     $Script:LastBlank = $false
@@ -3716,6 +4121,7 @@ function Start-BgJob([string]$Code, [hashtable]$Vars, [scriptblock]$OnDone, $Sta
     $body = $Code
     if (-not $rs) {
         $rs = [runspacefactory]::CreateRunspace()
+        $rs.ApartmentState = 'STA'
         $rs.Open()
         $own = $true
         $body = $Shared + "`n" + $Prelude + "`n" + $Code
@@ -3854,6 +4260,8 @@ $form.Add_Shown({
     Resume-Atendimento
     Start-UpdateCheck $false
     Write-Log 'Painel aberto' "v$AppVersion"
+    Show-WhatsNew
+    Invoke-AutoAssistant
 })
 $form.Add_KeyDown({
     param($s, $e)

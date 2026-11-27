@@ -1,4 +1,4 @@
-﻿TM TECH 2.7 PREMIUM - Central de Suporte TI
+﻿TM TECH 2.8 PREMIUM - Central de Suporte TI
 Túlio Moura | TI - Suporte - Infraestrutura | @tuliomoura7 | (37) 99145-0502
 
 REQUISITOS
@@ -48,6 +48,21 @@ SEGURANÇA
 - Licenciamento: somente licenças válidas e KMS autorizado pela organização.
 - Use somente em computadores que você administra.
 - Manual.pdf e Tutorial.mp4 são da versão anterior (ilustrativos).
+
+NOVIDADES DA 2.8
+- ASSISTENTE DE LIMPEZA: ao abrir, o TM TECH analisa o PC e conversa com você
+  ("Encontrei 2,4 GB para limpar..."), inclusive por voz (dá para desligar).
+  Mostra cada item com o tamanho: temporários do usuário e do Windows, cache do
+  Chrome e do Edge (sem apagar senhas/favoritos), cache de internet, relatórios
+  de erro, downloads antigos do Windows Update, Otimização de Entrega e Lixeira
+  (desmarcada por padrão; pede confirmação porque não dá para recuperar).
+  Opção "Não perguntar hoje". Também no botão "Assistente de limpeza" da tela
+  inicial e em Limpeza e Otimização.
+- Janela "Nova versão disponível" com as notas da versão e botão "Atualizar agora".
+- Janela "Novidades da versão" depois de cada atualização.
+- PROCURAR ARQUIVOS pelo nome neste PC, nas unidades de rede, numa pasta ou em
+  outro computador da rede (pastas compartilhadas e C$). Resultados ao vivo com
+  data, tamanho e caminho. No Mapa da rede: botão "Procurar arquivos aqui".
 
 NOVIDADES DA 2.7
 - Nome do computador e usuário logado em destaque no topo, com selo do modo.
